@@ -14,6 +14,9 @@ from taleb_kurtosis.power_law import PricingConfig, prepare_chain, price_vector
 SOURCE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json"
 MAX_BYTES = 40 * 1024 * 1024
 REFRESH_SECONDS = 300
+MODEL_VERSION = "bounded-put-v2-basis-splice"
+COMPARISON_ALPHAS = (2., 2.5, 2.75, 3., 3.5)
+COMPARISON_ANCHORS = (2.5, 3., 3.5, 4.)
 
 
 class FeedError(ValueError):
@@ -116,12 +119,12 @@ def freshness(snapshot, now=None):
 
 
 def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
-                      max_spread=.5, basis="mid"):
+                      max_spread=.5, basis="mid", anchor_sigma=3.):
     if basis not in {"mid", "bid_ask"}:
         raise ValueError("Unknown price basis")
     if not 1 <= dte_min <= dte_max <= 1095:
         raise ValueError("Invalid DTE range")
-    cfg = PricingConfig(alpha=alpha, anchor_sigma=3., min_edge=0., fee=fee, max_relative_spread=max_spread)
+    cfg = PricingConfig(alpha=alpha, anchor_sigma=anchor_sigma, min_edge=0., fee=fee, max_relative_spread=max_spread)
     when = snapshot.underlying_at.tz_convert("America/New_York").tz_localize(None).normalize()
     source = snapshot.puts.assign(dte=(snapshot.puts.expiry - when).dt.days)
     source = source[source.dte.between(dte_min, dte_max)]
@@ -131,14 +134,18 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
         q, reason = prepare_chain(chain, snapshot.spot, dte, cfg)
         audit = dict(series=series, expiry=expiry, dte=dte, raw_quotes=len(chain), eligible_quotes=0,
                      ranked_quotes=0, reason=reason, atm_iv=np.nan, anchor_strike=np.nan,
-                     anchor_sigma=np.nan, anchor_mid=np.nan,
+                     anchor_sigma=np.nan, anchor_mid=np.nan, anchor_target=anchor_sigma,
+                     alpha=alpha, basis=basis, model_version=MODEL_VERSION,
+                     source_generated_at=snapshot.generated_at, underlying_at=snapshot.underlying_at,
+                     fetched_at=snapshot.fetched_at, fee_per_side=fee, multiplier=cfg.multiplier,
+                     max_relative_spread=max_spread,
                      duplicate_rows=int(chain.STRIKE.duplicated(keep=False).sum()))
         if q.empty:
             audits.append(audit)
             continue
         smiles.append(q.assign(series=series, expiry=expiry))
         audit.update(atm_iv=float(q.atm_iv.iloc[0]), eligible_quotes=int(q.eligible_quote.sum()))
-        prices, anchor_index, reason = price_vector(q, snapshot.spot, cfg)
+        prices, anchor_index, reason = price_vector(q, snapshot.spot, cfg, basis)
         audit["reason"] = reason
         if reason != "ok":
             audits.append(audit)
@@ -146,38 +153,40 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
         anchor = q.iloc[anchor_index]
         anchor_mid = (anchor.P_BID + anchor.P_ASK) / 2
         audit.update(anchor_strike=float(anchor.STRIKE), anchor_sigma=float(anchor.sigma), anchor_mid=anchor_mid)
-        keep = np.isfinite(prices) & (prices > 0) & q.sigma.ge(3).to_numpy()
+        keep = np.isfinite(prices) & (prices > 0) & q.sigma.ge(anchor_sigma).to_numpy()
         result = q.loc[keep].copy()
-        model_mid = prices[keep] * anchor_mid / anchor.P_BID
+        mid_prices, _, mid_reason = price_vector(q, snapshot.spot, cfg, "mid")
+        bid_prices, _, bid_reason = price_vector(q, snapshot.spot, cfg, "bid_ask")
+        model_mid = mid_prices[keep]
         result["mid"] = (result.P_BID + result.P_ASK) / 2
         cost = (result.mid if basis == "mid" else result.P_ASK) + 2 * fee / cfg.multiplier
-        model = model_mid if basis == "mid" else prices[keep]
+        model = prices[keep]
+        market_price = result.mid if basis == "mid" else result.P_ASK
         result = result.assign(
             series=series, expiry=expiry, model_price=model, mid_model=model_mid,
-            discount=1 - cost / model, gross_mid_discount=1 - result.mid / model_mid,
-            bid_ask_discount=1 - (result.P_ASK + 2 * fee / cfg.multiplier) / prices[keep],
+            discount=1 - cost / model, gross_discount=1 - market_price / model,
+            gross_mid_discount=1 - result.mid / model_mid,
+            bid_ask_discount=1 - (result.P_ASK + 2 * fee / cfg.multiplier) / bid_prices[keep],
+            mid_check=mid_reason, bid_ask_check=bid_reason,
             cost_usd=cost * cfg.multiplier, anchor_strike=anchor.STRIKE,
-            anchor_sigma=anchor.sigma, anchor_mid=anchor_mid, alpha=alpha, basis=basis,
+            anchor_sigma=anchor.sigma, anchor_target=anchor_sigma, anchor_mid=anchor_mid, alpha=alpha, basis=basis,
             source_generated_at=snapshot.generated_at, underlying_at=snapshot.underlying_at,
             fetched_at=snapshot.fetched_at, data_type="delayed_indicative", source_url=SOURCE_URL,
-            fee_per_side=fee, multiplier=cfg.multiplier,
+            fee_per_side=fee, multiplier=cfg.multiplier, model_version=MODEL_VERSION,
         )
         # Sensitivities reuse the same raw chain and quote/slope screens as the heatmap.
         for exponent in [2.5, 3., 3.5]:
-            alternative, index, why = price_vector(q, snapshot.spot, replace(cfg, alpha=exponent))
+            alternative, index, why = price_vector(q, snapshot.spot, replace(cfg, alpha=exponent), basis)
             column = f"discount_alpha_{exponent:g}"
             result[column] = np.nan
             if why == "ok":
-                alt_anchor = q.iloc[index]
                 alt_model = alternative[keep]
-                if basis == "mid":
-                    alt_model = alt_model * (alt_anchor.P_BID + alt_anchor.P_ASK) / (2 * alt_anchor.P_BID)
                 result[column] = 1 - cost / alt_model
         sensitivity = result[[f"discount_alpha_{a:g}" for a in [2.5, 3., 3.5]]]
         result["robust_underpriced"] = sensitivity.notna().all(axis=1) & sensitivity.gt(0).all(axis=1)
         result["valuation"] = np.where(result.discount > 0, "Ponizej modelu", "Powyzej modelu")
         result.loc[result.discount.abs() < 1e-10, "valuation"] = "Przy modelu"
-        audit.update(ranked_quotes=len(result), reason="ok" if len(result) else "no_quotes_beyond_3sigma")
+        audit.update(ranked_quotes=len(result), reason="ok" if len(result) else "no_quotes_beyond_anchor")
         audits.append(audit)
         if not result.empty:
             ranked.append(result)
@@ -186,3 +195,46 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
     if not result.empty:
         result = result.sort_values("discount", ascending=False).reset_index(drop=True)
     return result, pd.DataFrame(audits), concat(smiles)
+
+
+def compare_snapshot(snapshot, dte_min=165, dte_max=195, fee=1., max_spread=.5,
+                     basis="mid", sigma_min=3., sigma_max=12.,
+                     anchors=COMPARISON_ANCHORS, alphas=COMPARISON_ALPHAS):
+    """Compare fixed scenarios on common contracts per root/expiry; never select a winner."""
+    if not anchors or not alphas or not np.isfinite([sigma_min, sigma_max]).all() or sigma_min > sigma_max:
+        raise ValueError("Nonempty scenarios and a valid sigma range required")
+    frames, checks = [], []
+    for anchor in sorted(set(anchors)):
+        for alpha in sorted(set(alphas)):
+            ranked, audit, _ = evaluate_snapshot(snapshot, dte_min, dte_max, alpha, fee, max_spread, basis, anchor)
+            if not ranked.empty:
+                frames.append(ranked[ranked.sigma.between(sigma_min, sigma_max)])
+            checks.append(audit)
+    audit = pd.concat(checks, ignore_index=True)
+    if audit.empty:
+        return audit
+    quotes = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    summaries = []
+    for (series, expiry), group in audit.groupby(["series", "expiry"], sort=True):
+        contracts = quotes[quotes.series.eq(series) & quotes.expiry.eq(expiry)] if not quotes.empty else quotes
+        valid = group[group.reason.eq("ok")]
+        common = None
+        for row in valid.itertuples():
+            subset = contracts[contracts.anchor_target.eq(row.anchor_target) & contracts.alpha.eq(row.alpha)]
+            ids = set(subset.option)
+            common = ids if common is None else common & ids
+        common = common or set()
+        for row in group.to_dict("records"):
+            row.update(common_contracts=len(common), valid_scenarios=len(valid), total_scenarios=len(group),
+                       sigma_min=sigma_min, sigma_max=sigma_max,
+                       median_gross_discount=np.nan, median_net_discount=np.nan)
+            if row["reason"] == "ok":
+                selected = contracts[contracts.anchor_target.eq(row["anchor_target"]) & contracts.alpha.eq(row["alpha"])
+                                     & contracts.option.isin(common)]
+                if selected.empty:
+                    row["reason"] = "no_common_contracts"
+                else:
+                    row.update(median_gross_discount=float(selected.gross_discount.median()),
+                               median_net_discount=float(selected.discount.median()))
+            summaries.append(row)
+    return pd.DataFrame(summaries)

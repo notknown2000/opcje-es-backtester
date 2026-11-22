@@ -158,7 +158,7 @@ docker compose run --rm -T --no-deps dashboard python -m unittest tests.test_pow
 ```
 
 Output: `results/power_law_dte_heatmap_anchor3/report.html`, with standalone PNG heatmaps and CSV tables.
-For a matched-sample midpoint comparison, run:
+For a midpoint comparison, run (choose a new directory if results already exist):
 
 ```bash
 docker compose run --rm -T --no-deps dashboard python -m taleb_kurtosis.power_law_heatmap --workers 4 --price-basis mid --output results/power_law_dte_heatmap_anchor3_mid
@@ -167,8 +167,10 @@ docker compose run --rm -T --no-deps dashboard python -m taleb_kurtosis.power_la
 The `mid` basis reprices both the 3-sigma anchor and evaluated puts at `(bid + ask) / 2`.
 It keeps the original USD 1 per contract per side commission and recomputes all discounts,
 frequencies, edges, annual statistics and heatmaps from individual quotes. Quote filters,
-anchor selection and the original bid-based slope/splice eligibility checks are unchanged,
-so the two variants use the same sample. `median_mid_discount` separately reports gross
+anchor selection are shared. Since model v2 / heatmap manifest v3, slope/splice checks
+use the selected price basis, so mid and bid/ask samples may differ. Saved older
+reports used a bid-based screen even for mid valuations and have not been rerun.
+`median_mid_discount` separately reports validated gross
 mid-to-mid discount without commissions in both variants. Mid prices are hypothetical fills,
 not evidence that trades could execute there. Use a separate output directory to preserve the
 original conservative results. The default remains `bid_ask`.

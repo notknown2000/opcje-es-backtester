@@ -4,7 +4,9 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 
-from taleb_kurtosis.power_law import PricingConfig, put_shape, relative_put_price, score_chain
+from taleb_kurtosis.power_law import (
+    PricingConfig, anchor_slope, prepare_chain, price_vector, put_shape, relative_put_price, score_chain,
+)
 from taleb_kurtosis.power_law_backtest import BacktestConfig, LongBook, aggregate_frequencies
 
 
@@ -13,6 +15,13 @@ def chain():
     prices = .1 * put_shape(np.minimum(strikes, 98), 100, 2.75)
     return pd.DataFrame(dict(STRIKE=strikes, P_BID=prices, P_ASK=prices + .02,
                              P_IV=.2, P_DELTA=np.where(strikes == 100, -.5, -.01)))
+
+
+def inconsistent_mid_chain():
+    anchor = 100 * np.exp(-3 * .2 * np.sqrt(180 / 365))
+    return pd.DataFrame(dict(STRIKE=[60., anchor, anchor + 1, 100.],
+                             P_BID=[.6, 1., 1.1, 5.], P_ASK=[.61, 1.4, 1.11, 5.1],
+                             P_IV=.2, P_DELTA=[-.01, -.01, -.02, -.5]))
 
 
 class PricingTests(unittest.TestCase):
@@ -34,6 +43,62 @@ class PricingTests(unittest.TestCase):
         self.assertTrue((np.diff(prices) > 0).all())
         self.assertTrue((np.diff(prices, 2) > 0).all())
         np.testing.assert_allclose(relative_put_price(k*50, 5000, 4000, 100, 2.75), prices*50)
+
+    def test_zero_strike_limit_is_quadratic(self):
+        for alpha in [1.01, 1.8, 2.75, 3., 6.]:
+            k = np.array([1e-7, 2e-7, 5e-7])
+            np.testing.assert_allclose(put_shape(k, 1., alpha) / k**2,
+                                       alpha * (alpha - 1) / 2, rtol=2e-6)
+
+    def test_slope_matches_finite_difference(self):
+        for alpha in [1.8, 2.75, 3., 6.]:
+            h = 1e-5
+            values = relative_put_price(np.array([80 - h, 80]), 100, 80, 2, alpha)
+            self.assertAlmostEqual((values[1] - values[0]) / h,
+                                   anchor_slope(100, 80, 2, alpha), places=5)
+
+    def test_mid_splice_rejected_even_when_bid_splice_passes(self):
+        cfg = PricingConfig(alpha=3, anchor_sigma=3)
+        q, _ = prepare_chain(inconsistent_mid_chain(), 100, 180, cfg)
+        bid, index, reason = price_vector(q, 100, cfg)
+        self.assertEqual(reason, 'ok')
+        self.assertTrue(np.isfinite(bid).any())
+        mid, index, reason = price_vector(q, 100, cfg, 'mid')
+        self.assertEqual(reason, 'anchor_slope_bound')
+        self.assertIsNone(index)
+        self.assertTrue(np.isnan(mid).all())
+
+    def test_mid_uses_mid_neighbor_not_ask_and_no_anchor_fallback(self):
+        q = inconsistent_mid_chain()
+        q.loc[2, ['P_BID', 'P_ASK']] = [1.11, 1.45]
+        cfg = PricingConfig(alpha=3, anchor_sigma=3)
+        q, _ = prepare_chain(q, 100, 180, cfg)
+        self.assertEqual(price_vector(q, 100, cfg)[2], 'ok')
+        self.assertEqual(price_vector(q, 100, cfg, 'mid')[2], 'anchor_slope_bound')
+
+    def test_mid_price_matches_direct_anchor_formula(self):
+        cfg = PricingConfig(alpha=2.75)
+        q, _ = prepare_chain(chain(), 100, 120, cfg)
+        prices, index, reason = price_vector(q, 100, cfg, 'mid')
+        self.assertEqual(reason, 'ok')
+        row = q.iloc[index]
+        keep = np.isfinite(prices)
+        expected = relative_put_price(q.STRIKE[keep], 100, row.STRIKE, (row.P_BID + row.P_ASK) / 2, cfg.alpha)
+        np.testing.assert_allclose(prices[keep], expected)
+        with self.assertRaises(ValueError):
+            price_vector(q, 100, cfg, 'last')
+
+    def test_mid_slope_bound_is_checked_after_scaling(self):
+        q = inconsistent_mid_chain()
+        strike = q.STRIKE.iloc[1]
+        price = .9 / anchor_slope(100, strike, 1., 3.)
+        q.loc[1, ['P_BID', 'P_ASK']] = [price, price * 1.5]
+        q.loc[2, ['P_BID', 'P_ASK']] = [price * 1.5 + 2, price * 1.5 + 2.1]
+        cfg = PricingConfig(alpha=3, anchor_sigma=3)
+        prepared, _ = prepare_chain(q, 100, 180, cfg)
+        self.assertEqual(price_vector(prepared, 100, cfg)[2], 'ok')
+        self.assertGreater(anchor_slope(100, strike, price * 1.25, 3.), 1)
+        self.assertEqual(price_vector(prepared, 100, cfg, 'mid')[2], 'anchor_slope_bound')
 
     def test_invalid_domain_and_no_inward_extrapolation(self):
         for k in [-1, 100, float('nan')]:

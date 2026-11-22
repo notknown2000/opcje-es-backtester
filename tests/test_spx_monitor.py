@@ -10,9 +10,9 @@ import pandas as pd
 from taleb_kurtosis.power_law import PricingConfig, relative_put_price
 from taleb_kurtosis.power_law_heatmap import scan_chain
 from taleb_kurtosis.spx_monitor import (
-    FeedError, evaluate_snapshot, fetch_snapshot, freshness, parse_snapshot,
+    FeedError, compare_snapshot, evaluate_snapshot, fetch_snapshot, freshness, parse_snapshot,
 )
-from tests.test_power_law import chain
+from tests.test_power_law import chain, inconsistent_mid_chain
 
 
 def payload(now=None):
@@ -92,6 +92,68 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(result.STRIKE.lt(result.anchor_strike).all())
         self.assertTrue(result.sigma.ge(3).all())
         self.assertTrue(result.data_type.eq("delayed_indicative").all())
+
+    def test_mid_failure_not_rescaled_from_valid_bid(self):
+        puts = inconsistent_mid_chain().assign(series='SPX', expiry=self.snapshot.puts.expiry.iloc[0],
+                                               option=['deep', 'anchor', 'higher', 'atm'])
+        snapshot = replace(self.snapshot, puts=puts)
+        ranked, audit, _ = evaluate_snapshot(snapshot)
+        self.assertTrue(ranked.empty)
+        self.assertEqual(audit.reason.iloc[0], 'anchor_slope_bound')
+        bid, _, _ = evaluate_snapshot(snapshot, basis='bid_ask')
+        self.assertFalse(bid.empty)
+        self.assertTrue(bid.mid_model.isna().all())
+        self.assertTrue(bid.gross_mid_discount.isna().all())
+        self.assertTrue(bid.mid_check.eq('anchor_slope_bound').all())
+
+    def test_gross_discount_is_independent_of_commissions(self):
+        free, _, _ = evaluate_snapshot(self.snapshot, fee=0)
+        paid, _, _ = evaluate_snapshot(self.snapshot, fee=2)
+        q = free.merge(paid, on='option', suffixes=('_free', '_paid'))
+        np.testing.assert_allclose(q.gross_discount_free, q.gross_discount_paid)
+        np.testing.assert_allclose(q.discount_free - q.discount_paid, .04 / q.model_price_paid)
+
+    def test_comparison_uses_common_contracts_and_records_invalid_scenarios(self):
+        anchors, alphas = (2.5, 3., 3.5, 4.), (2., 2.5, 2.75, 3., 3.5)
+        comparison = compare_snapshot(self.snapshot)
+        self.assertEqual(len(comparison), 20)
+        self.assertEqual(set(comparison.alpha), set(alphas))
+        self.assertEqual(set(comparison.anchor_target), set(anchors))
+        valid = comparison[comparison.reason.eq('ok')]
+        self.assertGreater(len(valid), 1)
+        self.assertEqual(valid.common_contracts.nunique(), 1)
+        models = []
+        for row in valid.itertuples():
+            q, _, _ = evaluate_snapshot(self.snapshot, alpha=row.alpha, anchor_sigma=row.anchor_target)
+            models.append(q[q.sigma.between(3, 12)])
+        common = set.intersection(*(set(q.option) for q in models))
+        self.assertEqual(valid.common_contracts.iloc[0], len(common))
+        for row, model in zip(valid.itertuples(), models):
+            subset = model[model.option.isin(common)]
+            self.assertAlmostEqual(row.median_gross_discount, subset.gross_discount.median())
+            self.assertAlmostEqual(row.median_net_discount, subset.discount.median())
+        invalid = comparison[~comparison.reason.eq('ok')]
+        self.assertTrue(invalid.median_gross_discount.isna().all())
+
+    def test_comparison_no_common_contracts_and_no_chains(self):
+        q = compare_snapshot(self.snapshot, sigma_min=14, sigma_max=15)
+        self.assertTrue(q.common_contracts.eq(0).all())
+        self.assertTrue(q.median_net_discount.isna().all())
+        self.assertFalse(q.reason.eq('ok').any())
+        self.assertTrue(compare_snapshot(self.snapshot, dte_min=1, dte_max=2).empty)
+        with self.assertRaises(ValueError):
+            compare_snapshot(self.snapshot, anchors=())
+
+    def test_comparison_does_not_pool_roots_or_expiries(self):
+        extra = self.snapshot.puts.assign(series='SPXW', option=lambda q: q.option.str.replace('SPX', 'SPXW'))
+        extra['expiry'] += pd.Timedelta(days=1)
+        extra['P_BID'] *= 2
+        extra['P_ASK'] *= 2
+        combined = replace(self.snapshot, puts=pd.concat([self.snapshot.puts, extra], ignore_index=True))
+        a = compare_snapshot(self.snapshot)
+        b = compare_snapshot(combined)
+        self.assertEqual(len(b), 40)
+        pd.testing.assert_frame_equal(a.reset_index(drop=True), b[b.series.eq('SPX')].reset_index(drop=True))
 
     def test_bidask_same_sample_and_more_conservative(self):
         mid, _, _ = evaluate_snapshot(self.snapshot)

@@ -19,8 +19,10 @@ using its public JSON snapshot at
 `https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json` (HTTP redirects followed).
 This is a website feed, not a contracted API with a stability or uptime guarantee.
 It can change format, throttle requests or become unavailable. No bypass of access
-restrictions is implemented. Usage remains subject to the provider's data terms;
-this local monitor does not redistribute the feed or provide a public service.
+restrictions is implemented. The Cboe quote page explicitly prohibits automated
+extraction. A reachable JSON endpoint is not permission to collect, archive or
+redistribute quotes. Obtain permission or use a licensed source before operating
+this adapter as a public service. This update does not resolve data licensing.
 
 - Delayed approximately 15 minutes, **never labelled real-time or executable**.
 - One shared fetch per five minutes while a browser session is open. UI freshness
@@ -53,26 +55,66 @@ Sigma is `log(S/K) / (ATM_IV * sqrt(DTE/365))`, using the nearest-strike put's I
 of this exact chain and snapshot. The common `power_law.py` bounded downside
 kernel is reused, rather than introducing another Taleb formula.
 
-The quote and anchor-slope eligibility checks match the historical mid heatmap:
+Quote eligibility is shared with the historical heatmap:
 positive bid, noncrossed bid/ask, finite IV/delta, spread/mid at most 50%,
 valid ATM put delta, duplicate-strike exclusion, anchor tolerance and the
-original bid-based slope/splice screen. Invalid ATM or absent anchor rejects
-the chain, without interpolation. Only puts beyond the anchor and at least
-3 sigma are valued. Charts can show other eligible strikes for IV context.
+price-basis-specific slope/splice screen. Invalid ATM or absent anchor rejects
+the chain, without interpolation. Mid mode tests the mid anchor against the next
+higher midpoint; bid/ask mode tests the bid anchor against the next higher ask.
+The zero-rate slope bound is checked before pricing, not before rescaling a bid
+model to mid. These are partial checks, not a full no-arbitrage calibration.
+Only puts beyond the actual anchor and at least the chosen anchor target are
+valued. Charts can show other eligible strikes for IV context.
 
 Mid mode anchors the model at anchor mid and compares with target mid plus
 round-trip commissions. Bid/ask mode anchors at bid and compares with ask plus
-the same commissions. Positive `discount = 1 - cost/model` is green; negative
-is red. Gross mid discount and conservative bid/ask discount are separate columns.
+the same commissions. `gross_discount = 1 - market_price/model` excludes fees;
+`discount = 1 - (market_price + round_trip_fees)/model` includes them. The default
+heatmap, counters and table filter use gross discount; the sidebar can switch all
+three to net. Both values remain in the table and CSV. A failed cross-basis model
+is NaN, with `mid_check` and `bid_ask_check` exported, never an unchecked price.
 This is relative valuation conditional on the anchor and alpha, **not evidence
 of absolute undervaluation or positive expected trading returns**.
 
 The heatmap is the median contract discount in each sigma bin, separately for
 each expiry/root, not the historical frequency of an opportunity. Empty cells
 are unavailable, not zero. Color saturation is +/-50%; values retain full precision.
-Alpha 2.5/3/3.5 sensitivity uses the same chain and its eligibility screens;
+Alpha 2.5/3/3.5 sensitivity uses the selected price basis and anchor;
 the robust flag requires positive discounts for all three, without missing models.
 CSV exports include the source, underlying and retrieval timestamps, actual
-anchor, price basis, fees via all-in cost and the delayed-indicative data label.
+anchor and its target, price basis, fees, model version, displayed metric and the
+delayed-indicative data label.
+
+## Fixed scenario comparison
+
+The default benchmark remains anchor 3 sigma / alpha 3. Anchor targets are
+2.5, 3, 3.5 and 4; the comparison tab evaluates each with alphas 2, 2.5, 2.75,
+3 and 3.5 against the same already-fetched snapshot. It never fits parameters,
+selects a winner or issues a trading recommendation. The main alpha input remains
+independent; it does not replace the fixed comparison grid.
+
+For each root/expiry, the comparison uses the intersection of eligible contracts
+across the scenarios that passed validation, after the sigma-range filter. The
+same contracts enter every available cell. Invalid scenarios remain missing with
+an explicit reason, and valid/total scenario counts are displayed. No common
+contracts means no comparison, not a zero-valued cell. Each row records the
+actual anchor, target, coverage and median gross/net discount. The main ranking's
+valuation-status filter does not remove contracts from this comparison.
+
+Alpha is the survival exponent, not the density exponent or a stable-law fit.
+The 3-sigma location does not establish the onset of a stable Pareto regime.
+See the [formula review](../data/wycena_opcji_metoda_taleba.md) for the bounded
+put integral, endpoint asymptotic and distinctions between tail definitions.
+
+## Historical results and storage
+
+Model `bounded-put-v2-basis-splice` changes eligibility of mid-based valuations;
+historical heatmap manifests now use version 3. Previously saved reports remain
+unchanged and must not be described as recalculated. Resume rejects old model
+hashes; use a new results directory for a fresh scan.
+
+No persistent snapshot archive or scheduled collector is implemented. Streamlit's
+five-minute cache is transient, not a research archive. Persistent storage is
+deferred until a suitable server/storage account and data permissions are available.
 
 General model documentation: [POWER_LAW_TAIL.md](POWER_LAW_TAIL.md).

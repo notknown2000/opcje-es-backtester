@@ -9,6 +9,7 @@ from taleb_kurtosis.power_law import PricingConfig, prepare_chain, price_vector,
 from taleb_kurtosis.power_law_heatmap import (
     DTE_LABELS, SIGMA_LABELS, daily_bins, dte_label, heatmap, matrix, run, scan_chain, summarize,
 )
+from tests.test_power_law import inconsistent_mid_chain
 
 
 def chain(iv=.2, spot=100., dte=120, when=pd.Timestamp("2020-01-02")):
@@ -20,6 +21,19 @@ def chain(iv=.2, spot=100., dte=120, when=pd.Timestamp("2020-01-02")):
 
 
 class HeatmapTests(unittest.TestCase):
+    def test_mid_rejects_inconsistent_splice_without_changing_bid_scan(self):
+        q = inconsistent_mid_chain().assign(UNDERLYING_LAST=100.)
+        when = pd.Timestamp('2020-01-02')
+        expiry = when + pd.Timedelta(days=180)
+        cfg = PricingConfig(alpha=3, anchor_sigma=3)
+        rows, audit = scan_chain(q, when, expiry, [3.], cfg, 'mid')
+        self.assertFalse(rows)
+        self.assertEqual(audit[0]['reason'], 'anchor_slope_bound')
+        rows, audit = scan_chain(q, when, expiry, [3.], cfg, 'bid_ask')
+        self.assertTrue(rows)
+        self.assertEqual(audit[0]['reason'], 'ok')
+        self.assertTrue(all(np.isnan(row['mid_discount']) for row in rows))
+
     def scan(self, q, alphas=(3.,)):
         return scan_chain(q, q.QUOTE_DATE.iloc[0], q.EXPIRE_DATE.iloc[0], alphas,
                           PricingConfig(alpha=3, anchor_sigma=3, fee=0))
@@ -176,8 +190,11 @@ class HeatmapTests(unittest.TestCase):
                 run(data, output, alpha=2.75, resume=True, workers=1)
             mid_output = root/'mid'
             mid = run(data, mid_output, min_days=1, min_years=1, workers=1, price_basis='mid')
-            self.assertTrue((mid.median_discount > result.median_discount).all())
-            pd.testing.assert_frame_equal(mid[['days', 'chains', 'quotes']], result[['days', 'chains', 'quotes']])
+            matched = mid.merge(result, on=['alpha', 'sigma_bin', 'dte_bin'], suffixes=('_mid', '_bid'))
+            self.assertGreater(len(matched), 0)
+            self.assertTrue((matched.median_discount_mid > matched.median_discount_bid).all())
+            for column in ['days', 'chains', 'quotes']:
+                np.testing.assert_array_equal(matched[column + '_mid'], matched[column + '_bid'])
             report = (mid_output/'report.html').read_text()
             self.assertIn('model z kotwicy mid', report)
             self.assertIn('Mid nie gwarantuje ceny wykonania', report)

@@ -90,10 +90,14 @@ def prepare_chain(chain: pd.DataFrame, reference: float, dte: int, cfg=PricingCo
     return q, "ok"
 
 
-def price_vector(q, reference, cfg):
+def price_vector(q, reference, cfg, price_basis="bid_ask"):
     """NaN for ineligible/inward strikes; arrays keep sensitivity scans cheap."""
+    if price_basis not in {"bid_ask", "mid"}:
+        raise ValueError("Unknown price basis")
     strikes = q.STRIKE.to_numpy()
     bid, ask = q.P_BID.to_numpy(), q.P_ASK.to_numpy()
+    anchor_prices = (bid + ask) / 2 if price_basis == "mid" else bid
+    splice_prices = (bid + ask) / 2 if price_basis == "mid" else ask
     valid = q.eligible_quote.to_numpy()
     distance = np.abs(q.sigma.to_numpy() - cfg.anchor_sigma)
     indices = np.flatnonzero(valid & (distance <= cfg.anchor_tolerance))
@@ -103,14 +107,15 @@ def price_vector(q, reference, cfg):
     anchor = indices[np.argmin(distance[indices])]
     # A put price derivative cannot exceed one (zero-rate bound). Also check
     # that the splice is compatible with at least the next higher quoted put.
-    slope = anchor_slope(reference, strikes[anchor], bid[anchor], cfg.alpha)
+    anchor_price = anchor_prices[anchor]
+    slope = anchor_slope(reference, strikes[anchor], anchor_price, cfg.alpha)
     higher = np.flatnonzero(valid & (strikes > strikes[anchor]))
-    if slope > 1 or (len(higher) and slope > (ask[higher[0]] - bid[anchor]) / (strikes[higher[0]] - strikes[anchor]) + 1e-9):
+    if slope > 1 or (len(higher) and slope > (splice_prices[higher[0]] - anchor_price) / (strikes[higher[0]] - strikes[anchor]) + 1e-9):
         return prices, None, "anchor_slope_bound"
     deeper = valid & (strikes < strikes[anchor])
     if not deeper.any():
         return prices, None, "no_deeper_quotes"
-    prices[deeper] = relative_put_price(strikes[deeper], reference, strikes[anchor], bid[anchor], cfg.alpha)
+    prices[deeper] = relative_put_price(strikes[deeper], reference, strikes[anchor], anchor_price, cfg.alpha)
     return prices, anchor, "ok"
 
 

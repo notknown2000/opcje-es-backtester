@@ -46,6 +46,25 @@ class MonitorDashboardTests(unittest.TestCase):
             app.number_input[0].set_value(3.5).run()
             self.assert_clean(app)
 
+    def test_scenarios_anchor_and_display_metric(self):
+        with patch("taleb_kurtosis.spx_monitor.fetch_snapshot", return_value=self.snapshot) as fetch:
+            app = self.app().run()
+            self.assert_clean(app)
+            self.assertIn('gross_discount', app.dataframe[0].value)
+            app.toggle(key='comparison_enabled').set_value(True).run()
+            self.assert_clean(app)
+            self.assertEqual(len(app.get('plotly_chart')), 4)
+            comparison = next(df.value for df in app.dataframe if 'common_contracts' in df.value)
+            self.assertEqual(len(comparison), 20)
+            app.select_slider[0].set_value(2.5).run()
+            self.assert_clean(app)
+            self.assertTrue(any('kotwica K' in c.value for c in app.caption))
+            app.get('segmented_control')[1].set_value('Po prowizjach').run()
+            self.assert_clean(app)
+            spec = json.loads(app.get('plotly_chart')[0].proto.spec)
+            self.assertIn('po prowizjach', spec['layout']['title']['text'])
+            self.assertEqual(fetch.call_count, 1)
+
     def test_stale_block_and_explicit_historical_view(self):
         old = parse_snapshot(payload("2020-03-16T16:00:00Z"))
         with patch("taleb_kurtosis.spx_monitor.fetch_snapshot", return_value=old):

@@ -13,14 +13,18 @@ docker compose up -d --build spx-monitor
 
 Open <http://localhost:8502>. No historical dataset or API key is required.
 The monitor reads Cboe's delayed SPX/SPXW feed and defaults to 165-195 DTE,
-same-chain ATM IV, a 3-sigma anchor, alpha 3 and mid-to-mid valuation with fees.
+same-chain ATM IV, a 3-sigma anchor, alpha 3 and gross mid-to-mid valuation.
+Round-trip fees are shown separately and can be included in the displayed discount.
 It includes a valuation heatmap, contract ranking, price curves, IV smile,
-alpha sensitivity, quote-quality diagnostics and CSV export.
+fixed anchor/alpha scenario comparisons, quote-quality diagnostics and CSV export.
 
 Quotes are delayed approximately 15 minutes. The shared API cache refreshes
 every five minutes while the page is open; there is no unattended collector.
 The feed is not a guaranteed real-time API. Green/red indicates prices below/above
 the assumed relative model, not guaranteed mispricing or executable trading signals.
+The Cboe quote page prohibits automated extraction; a reachable endpoint is not a
+data license. Obtain permission or a licensed source before public operation,
+archiving or redistribution. See the [data restrictions](docs/SPX_MONITOR.md#data).
 
 To use a different port:
 
@@ -67,8 +71,10 @@ docker compose run --build --rm -T --no-deps analytics python -m unittest tests.
 
 Other tests live in `tests/`. Some historical dashboard checks require local
 backtest artifacts and are skipped when those artifacts are absent.
-`tests/browser_spx_monitor.py` is an optional live browser check requiring
-Playwright/Chromium and a running monitor; set `SPX_MONITOR_URL` as needed.
+`tests/browser_spx_monitor.py` requires Playwright/Chromium and a running monitor.
+For offline browser QA, run `streamlit run tests/spx_monitor_fixture_app.py`
+and point `SPX_MONITOR_URL` at its URL. This separate, visibly labelled fixture
+uses synthetic quotes and makes no market-data requests.
 
 ## Local configuration
 

@@ -60,7 +60,8 @@ def scan_chain(chain, when, expiry, alphas, pricing, price_basis="bid_ask"):
             audits.append(audit)
             continue
         audit["atm_iv"] = float(prepared.atm_iv.iloc[0])
-        prices, anchor_index, why = price_vector(prepared, reference, replace(pricing, alpha=alpha))
+        cfg = replace(pricing, alpha=alpha)
+        prices, anchor_index, why = price_vector(prepared, reference, cfg, price_basis)
         audit["reason"] = why
         if why != "ok":
             audits.append(audit)
@@ -72,11 +73,10 @@ def scan_chain(chain, when, expiry, alphas, pricing, price_basis="bid_ask"):
         keep = np.isfinite(prices) & (prices > 0) & prepared.sigma.ge(3).to_numpy()
         q = prepared[keep]
         model = prices[keep]
-        mid_model = model * (anchor.P_BID + anchor.P_ASK) / (2 * anchor.P_BID)
+        mid_prices = prices if price_basis == "mid" else price_vector(prepared, reference, cfg, "mid")[0]
+        mid_model = mid_prices[keep]
         mid = (q.P_BID.to_numpy() + q.P_ASK.to_numpy()) / 2
         mid_discount = 1 - mid / mid_model
-        if price_basis == "mid":
-            model = mid_model
         cost = (mid if price_basis == "mid" else q.P_ASK.to_numpy()) + 2 * pricing.fee / pricing.multiplier
         discount = 1 - cost / model
         edge = model / cost - 1
@@ -209,7 +209,7 @@ def write_report(output, summary, audit, config):
               f"Dyskonto = 1 - ({cost_label} + prowizje w obie strony) / model z kotwicy {anchor_label}. +30% oznacza koszt zakupu o 30% nizszy od modelu, nie 30% zysku.</p>",
               f"<p>Wariant: <b>{price_basis}</b>. Prowizja: {config['pricing']['fee']:g} USD za kontrakt na strone. "
               "Kolumna median_mid_discount pokazuje mid-mid bez prowizji. Mid nie gwarantuje ceny wykonania. "
-              "Filtry plynnosci, kotwica i kwalifikacja lancuchow pozostaja takie same jak w wariancie bid-ask.</p>",
+              "Kontrola nachylenia uzywa wybranej podstawy cenowej; kwalifikacja lancuchow mid i bid-ask moze sie roznic.</p>",
               f"<p>Sigma = log(S/K) / (IV ATM tego dnia i lancucha x sqrt(DTE/365)), bez korekty stop i dywidend. "
               f"Minimum pokrycia: {config['min_days']} sesji i {config['min_years']} lat. "
               "Agregacja: mediana strike'ow w lancuchu, rowna waga lancuchow w sesji, mediana po sesjach. "
@@ -257,7 +257,7 @@ def run(data_dir=Path("data-parquet"), output=OUTPUT, alpha=3., limit_files=None
     if not files:
         raise ValueError("No SPX parquet files")
     source_doc = Path("data/wycena_opcji_metoda_taleba.md")
-    config = dict(version=2, pricing=asdict(pricing), price_basis=price_basis, primary_alpha=alpha, alphas=alphas,
+    config = dict(version=3, pricing=asdict(pricing), price_basis=price_basis, primary_alpha=alpha, alphas=alphas,
                   min_days=min_days, min_years=min_years, source_directory=str(data_dir.resolve()),
                   files=[dict(name=p.name, size=p.stat().st_size, mtime_ns=p.stat().st_mtime_ns) for p in files],
                   source_document_sha256=hashlib.sha256(source_doc.read_bytes()).hexdigest(),
@@ -307,7 +307,7 @@ def run(data_dir=Path("data-parquet"), output=OUTPUT, alpha=3., limit_files=None
                            "Anchor is the nearest eligible quote to 3 sigma within 0.25; actual anchor coordinates and prices are audited.",
                            ("Mid-anchored model versus mid plus USD 1 per contract per side (SPX x100). Mid fills are hypothetical; gross mid-to-mid discount is also saved in CSV."
                             if price_basis == "mid" else "Bid-anchored model versus ask plus USD 1 per contract per side (SPX x100). Mid-to-mid comparison is also saved in CSV."),
-                           "Both price bases use identical quote eligibility, anchor selection and bid-based slope/splice screening to isolate the pricing effect.",
+                           "Quote eligibility and anchor selection are shared, but slope/splice screening uses the selected price basis. Coverage may differ. Invalid mid comparisons are missing, not zero.",
                            "Bid > 0, spread/mid <= 50%, IV 3%-300%, valid delta; ATM delta -0.65 to -0.35. Duplicate strikes excluded.",
                            "Anchor slope/splice checks are partial zero-rate bounds, not a complete static-arbitrage calibration. No yield curves are available.",
                            "No verified AM/PM root identifiers, open interest, synchronized exchange timestamps, or order-book depth. Liquidity is screened by quoted spread only.",

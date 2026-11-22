@@ -46,7 +46,19 @@ Interpretacja parametru \(\alpha\):
 - mniejsza wartość \(\alpha\) oznacza grubszy ogon,
 - większa wartość \(\alpha\) oznacza szybszy zanik prawdopodobieństwa,
 - \(\alpha>1\) zapewnia istnienie pierwszego momentu,
-- skończona wariancja wymaga \(\alpha>2\), ale nie jest konieczna do zastosowania relatywnej wyceny opcji.
+- dla nieograniczonego dokładnego ogona Pareto moment rzędu \(p\) istnieje, gdy \(p<\alpha\).
+
+Konwencja dotyczy funkcji przeżycia: gęstość ma wykładnik \(\alpha+1\).
+Alpha 3 oznacza więc gęstość proporcjonalną do \(x^{-4}\), a nie \(x^{-3}\).
+Nie jest to parametr rozkładu 3-stabilnego: rodzina rozkładów stabilnych ma
+\(0<\alpha\le2\), z przypadkiem gaussowskim przy 2. W t-Studencie indeks ogona
+jest równy liczbie stopni swobody, ale jego parametr skali nie jest odchyleniem
+standardowym. Źródło: [Nolan, rozdział 1](https://edspace.american.edu/jpnolan/wp-content/uploads/sites/1720/2020/09/Chap1.pdf).
+
+Nasz model lewego ogona ogranicza stratę prostą do 100%, przy dodatnim progu
+wejścia w ogon. Wszystkie momenty tej ograniczonej części są skończone także
+przy alphie poniżej 2. Wniosków o nieskończonej wariancji nie należy przenosić
+z nieograniczonego Pareto na tę implementację.
 
 ---
 
@@ -171,10 +183,22 @@ P(K_2)=P(K_1)
 }
 $$
 
-To jest postać używana w `analiza_opcji.py` przez funkcje:
+To jest postać używana w `taleb_kurtosis/power_law.py` przez funkcje:
 
-- `result3_put_kernel`,
-- `result3_relative_put_prices`.
+- `put_shape`,
+- `relative_put_price`.
+
+Dla \(x=1-K/S_0\) oraz dodatniej gęstości proporcjonalnej do
+\(r^{-\alpha-1}\) na \([l,1]\) niezależne wyprowadzenie daje:
+
+$$
+\int_x^1 (r-x)r^{-\alpha-1}\,dr
+=\frac{x^{1-\alpha}-\alpha+(\alpha-1)x}{\alpha(\alpha-1)}.
+$$
+
+Wspólny mnożnik, w tym czynnik dyskontowy tego samego terminu, znika w ilorazie
+cen. Zakładamy ciągłą gęstość bez dodatkowej masy prawdopodobieństwa w \(S_T=0\).
+Taka masa dodałaby człon liniowy w strike'u i zmieniłaby relację cen.
 
 ### 5.2. Uwaga dotycząca równania (7) w artykule
 
@@ -182,40 +206,21 @@ W wydrukowanym równaniu (7) występuje zapis z potęgami \((K-S_0)^{1-\alpha}\)
 
 Dlatego implementacja nie kopiuje równania typograficznie. Używa powyższego bezwymiarowego kernela \(H(K)\), wynikającego bezpośrednio z całkowania gęstości podanej w sekcji o putach. Zachowuje on sens Result 3, daje wartości rzeczywiste dla dowolnego \(\alpha>1\) i jest wymiarowo spójny.
 
-### 5.3. Zachowanie asymptotyczne
+### 5.3. Granica przy strike'u bliskim zeru
 
-W dalekim ogonie dominująca relacja ma postać:
-
-$$
-P(K)\propto(S_0-K)^{1-\alpha}.
-$$
-
-Po podzieleniu przez cenę opcji kotwiczącej:
+Dla \(k=K/S_0\to0\) rozwinięcie używanego kernela wynosi:
 
 $$
-\frac{P(K)}{P(K_1)}
-\approx
-\left(\frac{S_0-K}{S_0-K_1}\right)^{1-\alpha}.
+H(k)=\frac{\alpha(\alpha-1)}2 k^2
+\left[1+\frac{\alpha+1}{3}k+O(k^2)\right].
 $$
 
-Po zalogarytmowaniu:
-
-$$
-\log\frac{P(K)}{P(K_1)}
-\approx
-(1-\alpha)
-\log\frac{S_0-K}{S_0-K_1}.
-$$
-
-Na wykresie log–log otrzymujemy zatem w przybliżeniu prostą o nachyleniu:
-
-$$
-\beta=1-\alpha,
-\qquad
-\boxed{\alpha=1-\beta}.
-$$
-
-Dla \(\alpha=3\) teoretyczne nachylenie wynosi \(-2\). Jeżeli rynek ma nachylenie mniej ujemne, na przykład \(-1{,}8\), odpowiada to \(\alpha\approx2{,}8\), czyli grubszemu ogonowi niż przy \(\alpha=3\).
+Zatem \(P(K)\propto K^2\), nie \((S_0-K)^{1-\alpha}\), w granicy \(K\to0\).
+Przybliżenie potęgowe w odległości \(S_0-K\) wymaga, aby pozostałe człony
+kernela były pomijalne, a obszar Pareto już obowiązywał. To ewentualny zakres
+pośredni, nie asymptotyka maksymalnej straty. Nie estymujemy alphy putów regułą
+\(\alpha=1-\beta\) z prostej log-log; należy dopasować pełny kernel i sprawdzić
+wrażliwość na wybrany zakres strike'ów.
 
 ---
 
@@ -270,6 +275,18 @@ $$
 gdzie \(r\) jest stopą wolną od ryzyka, a \(q\) stopą dywidendy lub convenience yield.
 
 Liczba \(\sigma\) jest tu tylko współrzędną opartą na ATM IV. Nie oznacza, że faktyczny rozkład jest normalny. Przy silnym skew IV dalekie strike'i mogą mieć znacznie wyższą zmienność implikowaną niż ATM.
+
+Monitor używa \(z=\log(S_0/K)/(IV_{ATM,T}\sqrt{DTE/365})\), bez korekty forwardu
+i dryfu. Każdy dzień, seria i termin mają własną ATM IV i własną kotwicę.
+Domyślne 3 sigma i alpha 3 to niezależne założenia, nie wynik kalibracji.
+
+W [Statistical Consequences of Fat Tails, wydanie 2025, rozdział 4.3](https://arxiv.org/pdf/2001.10488v4#page=89)
+granice obszarów wynikają z \(\partial^2p/\partial s^2=0\). Dla Gaussa
+zewnętrzna granica to \(\sqrt{(5+\sqrt{17})/2}\approx2.136\) odchylenia.
+Nie jest to test rozpoczęcia prawa Pareto. Przecięcie gęstości t-Studenta
+z normalną zależy od stopni swobody i normalizacji; dla jednakowej wariancji
+zewnętrzne dodatnie przecięcie wynosi około 2.552 przy 5 stopniach swobody,
+a 2.781 przy 3. W t-Studencie \(STD=s\sqrt{\nu/(\nu-2)}\) dla \(\nu>2\).
 
 ### Przykład z analizowanego łańcucha
 
@@ -371,6 +388,14 @@ Przed użyciem wyniku należy sprawdzić co najmniej:
 6. **Płynność:** spread, wolumen, open interest i wiek transakcji.
 7. **Dywidendy i forward:** szczególnie gdy zamiast indeksu używany jest futures albo proxy.
 
+Implementacja sprawdza tylko część ograniczeń: nachylenie modelu w kotwicy nie
+większe od 1 oraz zgodność z sieczną do następnego wyższego poprawnego strike'u.
+W trybie mid oba końce siecznej oraz kotwica są po midzie. W trybie bid/ask
+kotwica jest po bidzie, a wyższy strike po asku. Po odrzuceniu kotwicy nie
+wybieramy innej tylko po to, aby uzyskać pozytywny wynik.
+To przybliżenie przy zerowej stopie, nie pełna kontrola arbitrażu powierzchni;
+przy deterministycznym dyskontowaniu właściwa granica to \(P'(K)\le D(T)\).
+
 ---
 
 ## 11. Praktyczny algorytm
@@ -420,7 +445,12 @@ To ostatnie pytanie jest szczególnie użyteczne tam, gdzie BSM szybko wygasza c
 ## 14. Materiały powiązane
 
 - Artykuł: [Tail Option Pricing Under Power Laws](https://arxiv.org/abs/1908.02347)
-- Implementacja: `analiza_opcji.py`
-- Wyniki i wykresy: katalog `bsm_vs_market/`
+- Implementacja: `taleb_kurtosis/power_law.py`
+- Monitor: `taleb_kurtosis/spx_monitor_dashboard.py`
+- Wyniki historyczne: katalogi `results/power_law_dte_heatmap_anchor3*`
+- [Breeden i Litzenberger, 1978](https://www.gsb.stanford.edu/faculty-research/working-papers/prices-state-contingent-claims-implicit-option-prices)
+
+Raporty zapisane przed korektą kontroli midu nie są automatycznie przeliczane.
+Nowy skan wymaga nowego katalogu wyników; manifest wersji 3 rozróżnia metodologię.
 
 Dokument ma charakter analityczny i edukacyjny. Nie stanowi rekomendacji inwestycyjnej ani kompletnego modelu zarządzania ryzykiem.
