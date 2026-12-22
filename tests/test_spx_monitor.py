@@ -100,7 +100,7 @@ class SnapshotTests(unittest.TestCase):
         ranked, audit, _ = evaluate_snapshot(snapshot)
         self.assertTrue(ranked.empty)
         self.assertEqual(audit.reason.iloc[0], 'anchor_slope_bound')
-        bid, _, _ = evaluate_snapshot(snapshot, basis='bid_ask')
+        bid, _, _ = evaluate_snapshot(snapshot, basis='bid_ask', max_anchor_spread=.5)
         self.assertFalse(bid.empty)
         self.assertTrue(bid.mid_model.isna().all())
         self.assertTrue(bid.gross_mid_discount.isna().all())
@@ -169,6 +169,8 @@ class SnapshotTests(unittest.TestCase):
         q = self.snapshot.puts.assign(UNDERLYING_LAST=100.)
         records, _ = scan_chain(q, when, q.expiry.iloc[0], [3.],
                                 PricingConfig(alpha=3, anchor_sigma=3, min_edge=0), "mid")
+        # The historical scanner has no tick-floor screen; compare like with like.
+        result, _, _ = evaluate_snapshot(self.snapshot, exclude_tick_floor=False)
         bins = [3, 3.5, 4, 4.5, 5, 6, 7, 8, 10, 12, 15, np.inf]
         labels = ["3-3.5", "3.5-4", "4-4.5", "4.5-5", "5-6", "6-7", "7-8", "8-10", "10-12", "12-15", "15+"]
         result["bin"] = pd.cut(result.sigma, bins, labels=labels, right=False)
@@ -208,15 +210,63 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(result.empty)
         self.assertTrue(audit.empty)
 
-    def test_sensitivity_requires_all_models(self):
+    def test_sensitivity_gross_and_net_match_main_metric(self):
         result, _, _ = evaluate_snapshot(self.snapshot)
-        cols = ["discount_alpha_2.5", "discount_alpha_3", "discount_alpha_3.5"]
-        expected = result[cols].notna().all(axis=1) & result[cols].gt(0).all(axis=1)
-        self.assertTrue(result.robust_underpriced.equals(expected))
-        np.testing.assert_allclose(result.discount, result.discount_alpha_3)
+        np.testing.assert_allclose(result.gross_log_edge, result["gross_log_edge_alpha_3"])
+        np.testing.assert_allclose(result.net_log_edge, result["net_log_edge_alpha_3"])
+        np.testing.assert_allclose(result.gross_log_edge, np.log(result.model_price / result.mid))
+        np.testing.assert_allclose(result.net_log_edge, np.log(result.model_price / (result.mid + .02)))
+        self.assertNotIn("robust_underpriced", result)
+        # Deeper model prices fall with alpha, so edges are ordered across exponents.
+        # Alpha 3.5 fails the anchor slope bound on this alpha-2.75 chain: NaN, not zero.
+        self.assertTrue(result["gross_log_edge_alpha_3.5"].isna().all())
+        self.assertTrue((result["gross_log_edge_alpha_2.5"] > result["gross_log_edge_alpha_3"]).all())
+        np.testing.assert_array_equal(np.sign(result.gross_log_edge), np.sign(result.gross_discount))
+
+    def test_implied_and_local_alpha(self):
+        # Exact alpha 2.75 chain with zero spread: every exponent must be recovered.
+        q = self.snapshot.puts.copy()
+        q["P_ASK"] = q.P_BID
+        result, audit, _ = evaluate_snapshot(replace(self.snapshot, puts=q), exclude_tick_floor=False)
+        np.testing.assert_allclose(result.alpha_implied, 2.75, rtol=1e-8)
+        np.testing.assert_allclose(result.alpha_implied_low, result.alpha_implied_high, rtol=1e-8)
+        self.assertAlmostEqual(audit.alpha_local.iloc[0], 2.75, delta=.05)
+        np.testing.assert_allclose(result.alpha_gap, result.alpha_implied - result.alpha_local)
+        # A spread widens the band around the selected-basis estimate; out-of-bracket bounds are NaN.
+        spread, _, _ = evaluate_snapshot(self.snapshot, exclude_tick_floor=False)
+        low = spread.alpha_implied_low.dropna()
+        self.assertGreater(len(low), len(spread) // 2)
+        self.assertTrue((low <= spread.alpha_implied[low.index]).all())
+        self.assertTrue((spread.alpha_implied <= spread.alpha_implied_high).all())
+
+    def test_tick_floor_open_interest_and_anchor_spread(self):
+        q = self.snapshot.puts.copy()
+        q.loc[q.STRIKE.eq(46), ["P_BID", "P_ASK"]] = [.05, .10]
+        snapshot = replace(self.snapshot, puts=q)
+        kept, audit, _ = evaluate_snapshot(snapshot, exclude_tick_floor=False)
+        self.assertTrue(kept.loc[kept.STRIKE.eq(46), "tick_floor"].all())
+        dropped, audit_dropped, _ = evaluate_snapshot(snapshot)
+        self.assertFalse(dropped.STRIKE.eq(46).any())
+        self.assertFalse(dropped.tick_floor.any())
+        self.assertGreaterEqual(audit_dropped.tick_floor_excluded.iloc[0], 1)
+        q["open_interest"] = np.where(q.STRIKE.eq(50), 500, 5)
+        oi, audit_oi, _ = evaluate_snapshot(replace(self.snapshot, puts=q), min_open_interest=100)
+        self.assertEqual(set(oi.STRIKE), {50.})
+        self.assertGreater(audit_oi.open_interest_excluded.iloc[0], 0)
+        wide, audit_wide, _ = evaluate_snapshot(self.snapshot, max_anchor_spread=.01)
+        self.assertTrue(wide.empty)
+        self.assertEqual(audit_wide.reason.iloc[0], "wide_anchor_spread")
+        self.assertGreater(audit_wide.anchor_spread.iloc[0], .01)
+
+    def test_zero_bid_deep_puts_are_counted(self):
+        q = self.snapshot.puts.copy()
+        q.loc[q.STRIKE.isin([40., 42.]), "P_BID"] = 0
+        _, audit, _ = evaluate_snapshot(replace(self.snapshot, puts=q))
+        self.assertEqual(audit.deeper_zero_bid.iloc[0], 2)
 
     def test_invalid_parameters(self):
-        for kwargs in [dict(alpha=1), dict(dte_min=200, dte_max=100), dict(basis="last"), dict(fee=-1)]:
+        for kwargs in [dict(alpha=1), dict(dte_min=200, dte_max=100), dict(basis="last"), dict(fee=-1),
+                       dict(max_anchor_spread=0), dict(min_open_interest=-1)]:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 evaluate_snapshot(self.snapshot, **kwargs)
 

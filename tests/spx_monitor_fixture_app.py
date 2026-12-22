@@ -17,5 +17,5 @@ def fixture_snapshot():
 
 
 dashboard.fetch_snapshot = fixture_snapshot
-st.warning("DANE SYNTETYCZNE / TEST INTERFEJSU / BRAK NOTOWAN RYNKOWYCH")
+st.warning("DANE SYNTETYCZNE / TEST INTERFEJSU / BRAK NOTOWAŃ RYNKOWYCH")
 dashboard.main()

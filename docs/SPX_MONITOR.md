@@ -106,9 +106,38 @@ The 3-sigma location does not establish the onset of a stable Pareto regime.
 See the [formula review](../data/wycena_opcji_metoda_taleba.md) for the bounded
 put integral, endpoint asymptotic and distinctions between tail definitions.
 
+## Implied alpha diagnostics and screens (model v3)
+
+Model `bounded-put-v3-alpha-diagnostics` (`taleb_kurtosis/tail_alpha.py`) adds
+market-implied exponents next to the fixed-alpha valuation. The bounded put kernel
+`power_law.py` is unchanged, so historical scanner hashes are unaffected.
+
+- **Local alpha** solves `P'(K1)/P(K1) = H'(K1)/(S0 H(K1))` at the anchor. The market
+  slope is the central secant through the neighbouring eligible mids (a digital-put
+  price, Breeden-Litzenberger). No extrapolation is involved.
+- **Implied alpha** per deeper strike solves `H(K)/H(K1) = P(K)/P(K1)` with the selected
+  basis (mid/mid or ask/anchor bid). The band uses ask / anchor bid (lowest exponent)
+  and bid / anchor ask (highest). Both ratios are monotone in alpha, so solutions are
+  unique in [1.01, 15]; values outside the bracket are NaN, never clipped.
+- **Alpha gap** = implied - local. Positive: the far strike is priced with a thinner tail
+  than the near tail implies. This is the Taleb-consistent question and does not depend
+  on the assumed alpha. It is a diagnostic, without demonstrated predictive value.
+- **Edge** is `log(model / price)`, gross and net of fees: symmetric, unlike
+  `1 - price/model`, which is bounded above by 1. Discount columns remain in table and CSV.
+  Sensitivity columns `gross_log_edge_alpha_*` / `net_log_edge_alpha_*` follow the
+  selected cost metric. `robust_underpriced` was removed: deeper model prices fall
+  monotonically with alpha, so it reduced to the alpha-3.5 sign.
+- **Anchor spread** above 15% (configurable) rejects the chain with `wide_anchor_spread`;
+  another anchor is not searched for. The anchor spread rescales every model price.
+- **Tick floor**: quotes with bid <= 0.05 or ask <= 0.10 are flagged and, by default,
+  excluded from the ranking. Deeper puts with no bid are counted as `deeper_zero_bid`:
+  the quote filter removes them, and they are usually the cheapest strikes (selection bias).
+- **Open interest**: optional minimum; contracts with missing OI fail a positive limit.
+- Spot is still used instead of a parity forward; the sign of that bias depends on r - q.
+
 ## Historical results and storage
 
-Model `bounded-put-v2-basis-splice` changes eligibility of mid-based valuations;
+Model `bounded-put-v2-basis-splice` changed eligibility of mid-based valuations;
 historical heatmap manifests now use version 3. Previously saved reports remain
 unchanged and must not be described as recalculated. Resume rejects old model
 hashes; use a new results directory for a fresh scan.

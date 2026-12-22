@@ -32,6 +32,20 @@ To use a different port:
 SPX_MONITOR_PORT=8503 docker compose up -d spx-monitor
 ```
 
+The monitor also shows the market-implied tail exponent per strike, the local exponent
+at the anchor (from the put slope) and their gap, with tick-floor, anchor-spread and
+open-interest screens. See [implied alpha diagnostics](docs/SPX_MONITOR.md#implied-alpha-diagnostics-and-screens-model-v3).
+
+### Streamlit Community Cloud
+
+`streamlit_app.py` is the cloud entry point; dependencies come from `requirements.txt`.
+On <https://share.streamlit.io> choose **Create app**, this repository, branch `main`,
+main file `streamlit_app.py` and Python 3.12. Locally: `streamlit run streamlit_app.py`.
+
+> Deploying makes the app reachable from the internet. The Cboe quote page prohibits
+> automated extraction; keep the app private (Settings > Sharing) unless you have a
+> data license. Cboe may also block requests from cloud IP ranges.
+
 See [SPX monitor documentation](docs/SPX_MONITOR.md) for assumptions and limitations.
 
 ## Historical research
@@ -66,7 +80,7 @@ The [methodology note](data/wycena_opcji_metoda_taleba.md) is included without d
 Run the monitor and shared pricing regression tests:
 
 ```bash
-docker compose run --build --rm -T --no-deps analytics python -m unittest tests.test_spx_monitor tests.test_spx_monitor_dashboard tests.test_power_law tests.test_power_law_live tests.test_power_law_heatmap
+docker compose run --build --rm -T --no-deps analytics python -m unittest tests.test_spx_monitor tests.test_spx_monitor_dashboard tests.test_tail_alpha tests.test_power_law tests.test_power_law_live tests.test_power_law_heatmap
 ```
 
 Other tests live in `tests/`. Some historical dashboard checks require local

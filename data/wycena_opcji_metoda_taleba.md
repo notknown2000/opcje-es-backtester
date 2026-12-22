@@ -416,6 +416,14 @@ przy deterministycznym dyskontowaniu właściwa granica to \(P'(K)\le D(T)\).
 9. Sprawdź ograniczenia arbitrażowe.
 10. Powtórz analizę dla innych terminów DTE; nie przenoś automatycznie jednej kotwicy pomiędzy terminami.
 
+Monitor (model v3, `taleb_kurtosis/tail_alpha.py`) zamiast samego założenia \(\alpha\)
+pokazuje też \(\alpha\) implikowane rynkowo. Lokalne \(\alpha\) w kotwicy rozwiązuje
+\(P'(K_1)/P(K_1)=H'(K_1)/(S_0H(K_1))\), gdzie \(P'\) to sieczna z sąsiednich midów
+(cena digitala). \(\alpha\) implikowane dla dalszego strike'u rozwiązuje
+\(H(K)/H(K_1)=P(K)/P(K_1)\). Dodatnia luka \(\alpha_{impl}-\alpha_{lok}\) oznacza, że
+daleki ogon jest wyceniony cieniej, niż wynika z bliskiego ogona. To diagnostyka,
+bez potwierdzonej wartości predykcyjnej.
+
 ---
 
 ## 12. Ograniczenia
