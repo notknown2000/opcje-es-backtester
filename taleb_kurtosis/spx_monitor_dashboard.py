@@ -16,6 +16,7 @@ from taleb_kurtosis.spx_feed import YAHOO_URL
 from taleb_kurtosis.spx_monitor import (
     ABOVE, AT, BELOW, COMPARISON_ALPHAS, COMPARISON_ANCHORS, DEFAULT_ANCHOR_SPREAD, MODEL_VERSION,
     REFRESH_SECONDS, SENSITIVITY_ALPHAS, FeedError, compare_snapshot, evaluate_snapshot, fetch_snapshot, freshness,
+    preview_unranked,
 )
 
 GREEN, RED, TEAL, GREY = "#087f4f", "#b42338", "#007c91", "#767676"
@@ -23,6 +24,7 @@ DIVERGING = [[0, RED], [.5, "#ffffff"], [1, GREEN]]
 SIGMA_EDGES = [2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 10, 12, np.inf]
 SIGMA_LABELS = ["2.5-3", "3-3.5", "3.5-4", "4-4.5", "4.5-5", "5-6", "6-7", "7-8", "8-10", "10-12", "12+"]
 MAP_EDGE, MAP_GAP = "log(model / cena)", "Luka α"
+PRICE_BASES = {"Auto": "auto", "Mid / mid": "mid", "Bid / ask": "bid_ask"}
 
 
 @st.cache_data(ttl=REFRESH_SECONDS, max_entries=16, show_spinner=False)
@@ -41,6 +43,48 @@ def get_evaluation(snapshot, dte_range, alpha, fee, spread, basis, anchor_sigma,
 @st.cache_data(ttl=REFRESH_SECONDS, max_entries=8, show_spinner=False)
 def get_comparison(snapshot, dte_range, fee, spread, basis, sigma_range, screens):
     return compare_snapshot(snapshot, *dte_range, fee, spread, basis, *sigma_range, **dict(screens))
+
+
+def select_evaluation(snapshot, dte_range, alpha, fee, spread, requested, anchor_sigma, screens, series, sigma_range):
+    """Choose one validated basis for the entire view, before filtering by valuation sign."""
+    def evaluate(basis):
+        ranked, audit, smiles = get_evaluation(snapshot, tuple(dte_range), alpha, fee, spread, basis,
+                                              anchor_sigma, tuple(screens))
+        if series != "Wszystkie":
+            ranked, audit, smiles = (q[q.series.eq(series)] if not q.empty else q for q in (ranked, audit, smiles))
+        if not ranked.empty:
+            ranked = ranked[ranked.sigma.between(*sigma_range)]
+        return ranked, audit, smiles
+
+    basis = "mid" if requested == "auto" else requested
+    ranked, audit, smiles = evaluate(basis)
+    if requested == "auto" and ranked.empty and not audit.empty:
+        bid_ranked, bid_audit, bid_smiles = evaluate("bid_ask")
+        # Both evaluations use exactly the same snapshot. Keep the primary audit
+        # if neither basis passes, and expose both reasons in Jakość danych.
+        if not bid_ranked.empty:
+            basis = "bid_ask"
+            ranked, smiles = bid_ranked, bid_smiles
+            audit = bid_audit.merge(audit[["series", "expiry", "reason"]].rename(columns={"reason": "mid_reason"}),
+                                    on=["series", "expiry"], validate="one_to_one")
+        else:
+            audit = audit.merge(bid_audit[["series", "expiry", "reason"]].rename(columns={"reason": "bid_ask_reason"}),
+                                on=["series", "expiry"], validate="one_to_one")
+    return basis, ranked, audit, smiles
+
+
+def rejection_summary(reasons):
+    labels = {
+        "anchor_slope_bound": "niespójne nachylenie w kotwicy",
+        "no_liquid_anchor": "brak płynnej kotwicy",
+        "wide_anchor_spread": "zbyt duży spread kotwicy",
+        "invalid_atm": "brak poprawnego kwotowania ATM",
+        "invalid_chain": "brak poprawnych kwotowań",
+        "no_deeper_quotes": "brak kwotowań poniżej kotwicy",
+        "no_quotes_beyond_anchor": "brak kontraktów po filtrach jakości",
+        "ok": "kontrakty poza zakresem sigma",
+    }
+    return " · ".join(f"{labels.get(code, code)} ({n})" for code, n in reasons.value_counts().items())
 
 
 def chart_style(fig, title, height=390):
@@ -178,21 +222,43 @@ def smile_figure(smile, anchor=None):
     return chart_style(iv, "Uśmiech IV / puty")
 
 
-def show_unranked_quotes(snapshot, audit, basis):
+def show_unranked_quotes(snapshot, audit, requested, preview):
     """Keep the received market quotes visible when model screens reject the chain."""
     if audit.empty:
         st.info("Brak wycenionych kontraktów. Sprawdź serię i zakres dni do wygaśnięcia.")
         return
-    if audit.reason.eq("anchor_slope_bound").all():
-        message = "Model odrzucił wszystkie serie, bo nachylenie w kotwicy jest zbyt duże względem cen opcji."
-        if basis == "mid":
-            message += " Możesz porównać wynik po zmianie cen na Bid / ask."
-        st.info(message)
+    if requested == "auto":
+        st.info(f"Brak kontraktów w rankingu. Mid / mid — {rejection_summary(audit.reason)}. "
+                f"Bid / ask — {rejection_summary(audit.bid_ask_reason)}.")
     else:
-        st.info("Brak wycenionych kontraktów dla wybranych filtrów. Powody odrzuceń znajdziesz w zakładce Jakość danych.")
+        st.info(f"Brak kontraktów w rankingu. Powody odrzucenia — {rejection_summary(audit.reason)}. "
+                "Wybierz Auto w polu Ceny, aby sprawdzić obie metody.")
+    if not preview.empty:
+        row = audit.iloc[0]
+        method = "Mid / mid" if row.basis == "mid" else "Bid / ask"
+        st.warning(f"**Wycena scenariuszowa poza rankingiem** · {method} · α = {row.alpha:g} · "
+                   f"{len(preview):,} kontraktów. W kotwicy cena modelowa rośnie szybciej niż wynika "
+                   "z kwotowania kolejnego strike’u. Tych cen nie używamy do oceny dyskonta.")
+        market = "mid" if row.basis == "mid" else "P_ASK"
+        columns = ["option", "STRIKE", market, "preview_price", "sigma", "dte", "anchor_strike",
+                   "model_slope", "market_slope"]
+        st.dataframe(preview.sort_values(["expiry", "series", "sigma"])[columns],
+                     hide_index=True, width="stretch", column_config={
+                         "option": "Kontrakt", "STRIKE": "Strike", "mid": "Mid", "P_ASK": "Ask", "dte": "DTE",
+                         "anchor_strike": "Kotwica K", "sigma": st.column_config.NumberColumn("Sigma", format="%.2f"),
+                         "preview_price": st.column_config.NumberColumn("Scenariusz (pkt)", format="%.3f"),
+                         "model_slope": st.column_config.NumberColumn("Nachylenie modelu", format="%.4f"),
+                         "market_slope": st.column_config.NumberColumn("Nachylenie rynku", format="%.4f")})
+        with st.expander("Wszystkie kwotowania"):
+            show_market_quotes(snapshot, audit)
+    else:
+        show_market_quotes(snapshot, audit)
+
+
+def show_market_quotes(snapshot, audit):
     quotes = snapshot.puts.merge(audit[["series", "expiry", "dte"]], on=["series", "expiry"])
     quotes = quotes.assign(distance=(quotes.STRIKE - snapshot.spot).abs()).sort_values(["distance", "expiry"])
-    st.caption(f"Kwotowania bez wyceny modelowej · {len(quotes):,} putów · od najbliższych poziomowi SPX")
+    st.caption(f"Kwotowania rynkowe · {len(quotes):,} putów · od najbliższych poziomowi SPX")
     st.dataframe(quotes[["option", "expiry", "dte", "STRIKE", "P_BID", "P_ASK", "P_IV", "open_interest"]],
                  hide_index=True, width="stretch", column_config={
                      "option": "Kontrakt", "expiry": st.column_config.DateColumn("Wygasanie"), "dte": "DTE",
@@ -218,24 +284,28 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
         if not allow_stale or message.startswith("Niespójny"):
             return
         st.warning("ARCHIWALNY SNAPSHOT: ranking dotyczy daty danych, nie bieżącego rynku.")
-    ranked, audit, smiles = get_evaluation(snapshot, tuple(dte_range), alpha, fee, spread, basis, anchor_sigma,
-                                           tuple(screens))
+    requested = basis
+    basis, ranked, audit, smiles = select_evaluation(
+        snapshot, dte_range, alpha, fee, spread, requested, anchor_sigma, screens, series, sigma_range)
+    if requested == "auto" and basis == "bid_ask":
+        st.info(f"**Auto · Bid / ask** · {len(ranked):,} wycen. "
+                "Kotwicą jest bid, a ceną porównawczą ask puta. "
+                f"Powody odrzucenia serii w Mid / mid — {rejection_summary(audit.mid_reason)}.")
+    elif not ranked.empty:
+        method = "Mid / mid" if basis == "mid" else "Bid / ask"
+        st.caption(f"{'Auto · ' if requested == 'auto' else ''}{method} · {len(ranked):,} wycenionych kontraktów")
     if not fresh and not ranked.empty:
         ranked = ranked.assign(data_type="historical_snapshot")
-    if series != "Wszystkie":
-        ranked = ranked[ranked.series.eq(series)] if not ranked.empty else ranked
-        audit = audit[audit.series.eq(series)] if not audit.empty else audit
-        smiles = smiles[smiles.series.eq(series)] if not smiles.empty else smiles
     if not ranked.empty:
-        ranked = ranked[ranked.sigma.between(*sigma_range)]
-        ranked = ranked.assign(valuation=np.where(ranked[metric] > 0, BELOW, ABOVE), displayed_metric=metric)
+        ranked = ranked.assign(valuation=np.where(ranked[metric] > 0, BELOW, ABOVE), displayed_metric=metric,
+                               requested_basis=requested)
         ranked.loc[ranked[metric].abs() < 1e-10, "valuation"] = AT
         ranked = ranked.sort_values(edge_column, ascending=False)
-    priced = int(audit.reason.eq("ok").sum()) if not audit.empty else 0
-    local = audit.alpha_local[audit.reason.eq("ok")].median() if not audit.empty else np.nan
+    displayed = ranked.drop_duplicates(["series", "expiry"]) if not ranked.empty else ranked
+    local = displayed.alpha_local.median() if not displayed.empty else np.nan
     a, b, c, d, e = st.columns(5)
     a.metric("SPX", f"{snapshot.spot:,.2f}")
-    b.metric("Łańcuchy wycenione", f"{priced} / {len(audit)}")
+    b.metric("Serie w rankingu", f"{len(displayed)} / {len(audit)}")
     c.metric("α lokalne (mediana)", f"{local:.2f}" if np.isfinite(local) else "–",
              help="Wykładnik implikowany przez nachylenie cen putów w kotwicy (cena digitala). Bez ekstrapolacji.")
     d.metric("Poniżej modelu", str(int(ranked.valuation.eq(BELOW).sum())) if not ranked.empty else "0")
@@ -246,13 +316,18 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
     ranking, curves, variants, diagnostics = st.tabs(["Wycena", "Łańcuch i α", "Warianty", "Jakość danych"])
     with ranking:
         if ranked.empty:
-            show_unranked_quotes(snapshot, audit, basis)
+            limits = dict(screens)
+            preview = preview_unranked(smiles, audit, sigma_range, limits.get("exclude_tick_floor", True),
+                                       limits.get("min_open_interest", 0.))
+            show_unranked_quotes(snapshot, audit, requested, preview)
         else:
             st.plotly_chart(discount_map(ranked, edge_column, map_metric), width="stretch",
                             config={"displayModeBar": False})
             selected = ranked if status == "Wszystkie" else ranked[ranked.valuation.eq(status)]
-            columns = ["option", "series", "expiry", "dte", "STRIKE", "sigma", "P_BID", "mid", "P_ASK",
-                       "model_price", edge_column, "gross_discount", "discount", "alpha_implied",
+            market = "mid" if basis == "mid" else "P_ASK"
+            columns = ["option", "STRIKE", market, "model_price", metric, "sigma", "dte", "expiry", "series",
+                       "P_BID", "P_ASK" if basis == "mid" else "mid", edge_column,
+                       "discount" if metric == "gross_discount" else "gross_discount", "alpha_implied",
                        "alpha_implied_low", "alpha_implied_high", "alpha_gap", "relative_spread", "tick_floor",
                        "valuation", "P_IV", "open_interest", "cost_usd"]
             table = selected[columns].copy()
@@ -265,6 +340,7 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
                 ("alpha_implied", "α impl."), ("alpha_implied_low", "α min (ask)"),
                 ("alpha_implied_high", "α max (bid)"), ("alpha_gap", "Luka α"), ("sigma", "Sigma")]})
             config.update({"expiry": st.column_config.DateColumn("Wygasanie"), "STRIKE": "Strike",
+                           "P_BID": "Bid", "P_ASK": "Ask", "mid": "Mid", "option": "Kontrakt",
                            edge_column: st.column_config.NumberColumn(f"log(model/cena) {metric_title(edge_column)}",
                                                                       format="%.3f"),
                            "model_price": st.column_config.NumberColumn("Model (pkt)", format="%.3f"),
@@ -273,7 +349,8 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
             st.download_button("CSV", selected.to_csv(index=False), "spx_tail_valuation.csv", icon=":material/download:")
     with curves:
         if ranked.empty:
-            st.info("Brak wycen modelowych w tym zakresie.")
+            st.info("Brak serii w rankingu. Poniżej dostępne krzywe IV." if not smiles.empty
+                    else "Brak łańcuchów z poprawną zmiennością ATM.")
             if not smiles.empty:
                 for (root, expiry), smile in smiles.groupby(["series", "expiry"]):
                     st.caption(f"{root} / {expiry:%Y-%m-%d} / ATM IV {smile.atm_iv.iloc[0]:.2%}")
@@ -337,7 +414,9 @@ def main():
         st.caption("Yahoo Finance / SPX + SPXW / opóźnione")
         dte = st.slider("Dni do wygaśnięcia", 30, 365, (165, 195), step=1)
         series = st.selectbox("Seria", ["Wszystkie", "SPX", "SPXW"])
-        basis_label = st.segmented_control("Ceny", ["Mid / mid", "Bid / ask"], default="Mid / mid")
+        basis_label = st.segmented_control("Ceny", list(PRICE_BASES), default="Auto",
+                                           help="Auto sprawdza Mid / mid. Jeśli nie ma wycen dla wybranej serii "
+                                                "i zakresu sigma, sprawdza Bid / ask na tych samych danych.")
         metric_label = st.segmented_control("Dyskonto", ["Brutto", "Po prowizjach"], default="Brutto")
         map_metric = st.segmented_control("Mapa", [MAP_EDGE, MAP_GAP], default=MAP_EDGE) or MAP_EDGE
         anchor = st.select_slider("Kotwica / sigma ATM IV", options=list(COMPARISON_ANCHORS), value=3.)
@@ -374,7 +453,7 @@ def main():
             st.info("Brak danych rynkowych. Nie podstawiono danych historycznych ani syntetycznych.")
             st.link_button("Opcje SPX w Yahoo Finance", YAHOO_URL)
             return
-        render_snapshot(snapshot, dte, alpha, fee, spread, "bid_ask" if basis_label == "Bid / ask" else "mid",
+        render_snapshot(snapshot, dte, alpha, fee, spread, PRICE_BASES[basis_label or "Auto"],
                         series, sigma, status, allow_stale, anchor,
                         "gross_discount" if metric_label == "Brutto" else "discount", map_metric, screens)
     panel()

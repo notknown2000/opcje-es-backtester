@@ -26,7 +26,7 @@ def main():
             assert not errors, errors
             visible = page.locator('[data-testid="stPlotlyChart"]:visible')
             # The live market may fail the slope screen even when quotes arrived.
-            if page.get_by_text("Kwotowania bez wyceny modelowej", exact=False).is_visible():
+            if page.get_by_text("Brak kontraktów w rankingu", exact=False).is_visible():
                 assert page.get_by_text("DANE SYNTETYCZNE", exact=False).count() == 0
                 page.screenshot(path=str(output / f"{name}-quotes.png"), full_page=True)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")

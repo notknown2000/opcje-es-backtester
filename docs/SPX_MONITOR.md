@@ -44,9 +44,8 @@ or synthetic prices are substituted when Yahoo is unavailable.
   60 minutes blocks the current ranking. To inspect old quotes after the
   market closes, select **Podgląd nieaktualnego snapshotu**. Future or inconsistent
   timestamps block the ranking even in historical mode.
-- If model screens reject every chain, **Wycena** shows the received put quotes
-  without model prices. **Łańcuch i α** still shows available IV smiles.
-  The **Mid / mid** and **Bid / ask** screens can yield different results.
+- If model screens reject every chain, **Wycena** explains the reasons and shows
+  the received puts. **Łańcuch i α** still shows available IV smiles.
 
 Yahoo can rate-limit access, particularly on shared hosts. The yfinance project
 describes Yahoo Finance data as intended for personal use. Check the provider's
@@ -54,10 +53,24 @@ terms and obtain appropriate rights before publishing or redistributing quotes.
 
 ## Valuation
 
-Defaults: puts at 165-195 calendar DTE, alpha 3, anchor 3 sigma +/-0.25,
-mid-to-mid pricing, USD 1 per contract per side, SPX multiplier 100.
+The default view uses puts at 165-195 calendar DTE, alpha 3, an anchor at
+3 sigma +/-0.25, automatic price selection, USD 1 per side and a multiplier of 100.
 DTE is measured from the source underlying observation's New York date, so an
 old snapshot is never aged forward while retaining its old prices.
+
+**Auto** checks **Mid / mid** first. If no contracts pass for the selected series,
+DTE and sigma range, it checks **Bid / ask** against the same snapshot with
+the same alpha, anchor and quality limits. The ranking, curves and scenario grid
+use a single basis. Filtering the table by discount sign never changes that choice.
+The ranking CSV records `requested_basis` and the effective `basis`. The selection
+can change on refresh. Select either basis explicitly to keep it fixed.
+
+If neither check succeeds, Auto retains the mid diagnostics. When the only
+failed model check is the slope comparison against the next higher strike,
+**Wycena scenariuszowa poza rankingiem** displays the formula price and both
+slopes. This preview keeps the absolute slope bound of 1, the selected price
+basis, the original anchor and the liquidity filters. Preview prices never
+enter discount calculations, ranking counts, heatmaps or ranking CSV exports.
 
 Each root and expiry is independent: SPX and SPXW are not combined. OCC symbols
 provide the actual quoted expiry; no monthly-expiry aliases are introduced.

@@ -13,8 +13,10 @@ docker compose up -d --build spx-monitor
 
 Open <http://localhost:8502>. No historical dataset or API key is required.
 The monitor reads delayed SPX/SPXW options from [Yahoo Finance](https://finance.yahoo.com/quote/%5ESPX/options/)
-via `yfinance` and defaults to 165-195 DTE,
-same-chain ATM IV, a 3-sigma anchor, alpha 3 and gross mid-to-mid valuation.
+via `yfinance` and defaults to 165-195 DTE, same-chain ATM IV, a 3-sigma anchor
+and alpha 3. **Auto** tries mid-to-mid pricing first. If the selected series and
+sigma range have no qualifying contracts, it checks bid/ask on the same quotes.
+The monitor displays which basis it used. You can also select either basis manually.
 Round-trip fees are shown separately and can be included in the displayed discount.
 It includes a valuation heatmap, contract ranking, price curves, IV smile,
 fixed anchor/alpha scenario comparisons, quote-quality diagnostics and CSV export.
@@ -22,8 +24,9 @@ fixed anchor/alpha scenario comparisons, quote-quality diagnostics and CSV expor
 The monitor requests the `^SPX` option chain, with an approximate 15-minute delay.
 It caches each DTE range for five minutes while the page is open. Yahoo supplies
 bid, ask and IV. The quote screens use estimated Black–Scholes put delta at zero
-rates and dividends. If no contracts pass the model screens, the **Wycena** tab
-shows the received quotes separately. See [data and limitations](docs/SPX_MONITOR.md#data).
+rates and dividends. When a model slope conflicts with adjacent quotes, the
+**Wycena** tab can show a separate scenario outside the ranking.
+See [data and limitations](docs/SPX_MONITOR.md#data).
 
 To use a different port:
 

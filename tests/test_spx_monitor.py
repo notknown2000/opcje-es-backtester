@@ -8,7 +8,7 @@ import pandas as pd
 from taleb_kurtosis.power_law import PricingConfig, relative_put_price
 from taleb_kurtosis.power_law_heatmap import scan_chain
 from taleb_kurtosis.spx_monitor import (
-    FeedError, compare_snapshot, evaluate_snapshot, freshness, parse_snapshot,
+    FeedError, compare_snapshot, evaluate_snapshot, freshness, parse_snapshot, preview_unranked,
 )
 from tests.test_power_law import chain, inconsistent_mid_chain
 
@@ -97,6 +97,42 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(bid.mid_model.isna().all())
         self.assertTrue(bid.gross_mid_discount.isna().all())
         self.assertTrue(bid.mid_check.eq('anchor_slope_bound').all())
+
+    def test_preview_keeps_failed_splice_separate_from_ranking_for_each_basis(self):
+        puts = inconsistent_mid_chain().assign(series="SPX", expiry=self.snapshot.puts.expiry.iloc[0],
+                                               option=["deep", "anchor", "higher", "atm"])
+        puts.loc[1, ["P_BID", "P_ASK"]] = [1., 1.02]
+        puts.loc[2, ["P_BID", "P_ASK"]] = [1.01, 1.05]
+        for basis, price, secant in [("mid", 1.01, .02), ("bid_ask", 1., .05)]:
+            with self.subTest(basis=basis):
+                ranked, audit, smiles = evaluate_snapshot(replace(self.snapshot, puts=puts), basis=basis)
+                preview = preview_unranked(smiles, audit, (3, 12))
+                self.assertTrue(ranked.empty)
+                self.assertEqual(audit.reason.iloc[0], "anchor_slope_bound")
+                self.assertEqual(audit.ranked_quotes.iloc[0], 0)
+                self.assertEqual(preview.option.tolist(), ["deep"])
+                self.assertFalse({"discount", "valuation", "model_price"} & set(preview))
+                row = preview.iloc[0]
+                self.assertAlmostEqual(row.preview_price, relative_put_price(60, 100, puts.STRIKE.iloc[1], price, 3))
+                self.assertAlmostEqual(row.market_slope, secant)
+                self.assertGreater(row.model_slope, secant)
+                self.assertTrue(preview_unranked(smiles, audit, (4, 12)).empty)
+                self.assertTrue(preview_unranked(smiles, audit, (3, 12), min_open_interest=1).empty)
+
+    def test_preview_retains_hard_slope_anchor_spread_and_quote_screens(self):
+        puts = inconsistent_mid_chain().assign(series="SPX", expiry=self.snapshot.puts.expiry.iloc[0],
+                                               option=["deep", "anchor", "higher", "atm"], open_interest=42)
+        puts.loc[0, ["P_BID", "P_ASK"]] = [.05, .06]
+        _, audit, smiles = evaluate_snapshot(replace(self.snapshot, puts=puts))
+        self.assertTrue(preview_unranked(smiles, audit, (3, 12), exclude_tick_floor=False).empty)
+        _, audit, smiles = evaluate_snapshot(replace(self.snapshot, puts=puts), max_anchor_spread=.5)
+        self.assertTrue(preview_unranked(smiles, audit, (3, 12)).empty)
+        self.assertEqual(len(preview_unranked(smiles, audit, (3, 12), False, 42)), 1)
+        self.assertTrue(preview_unranked(smiles, audit, (3, 12), False, 43).empty)
+        puts.loc[1, ["P_BID", "P_ASK"]] = [20., 20.1]
+        _, audit, smiles = evaluate_snapshot(replace(self.snapshot, puts=puts))
+        self.assertEqual(audit.reason.iloc[0], "anchor_slope_bound")
+        self.assertTrue(preview_unranked(smiles, audit, (3, 12), exclude_tick_floor=False).empty)
 
     def test_gross_discount_is_independent_of_commissions(self):
         free, _, _ = evaluate_snapshot(self.snapshot, fee=0)

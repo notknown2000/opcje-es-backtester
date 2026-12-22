@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 
-from taleb_kurtosis.power_law import PricingConfig, prepare_chain, price_vector
+from taleb_kurtosis.power_law import PricingConfig, anchor_slope, prepare_chain, price_vector, relative_put_price
 from taleb_kurtosis.spx_feed import FeedError, Snapshot, fetch_snapshot, freshness, parse_snapshot
 from taleb_kurtosis.tail_alpha import anchor_market_slope, implied_alpha, local_alpha
 
@@ -151,6 +151,47 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
     if not result.empty:
         result = result.sort_values("discount", ascending=False).reset_index(drop=True)
     return result, pd.DataFrame(audits), concat(smiles)
+
+
+def preview_unranked(smiles, audit, sigma_range, exclude_tick_floor=True, min_open_interest=0.) -> pd.DataFrame:
+    """Illustrate a failed splice using the selected kernel, without producing ranking signals."""
+    if smiles.empty or audit.empty:
+        return pd.DataFrame()
+    frames = []
+    for row in audit[audit.reason.eq("anchor_slope_bound")].itertuples():
+        q = smiles[smiles.series.eq(row.series) & smiles.expiry.eq(row.expiry) & smiles.eligible_quote]
+        if q.empty:
+            continue
+        # Match price_vector's nearest eligible anchor and next higher strike.
+        cfg = PricingConfig(alpha=row.alpha, anchor_sigma=row.anchor_target)
+        distance = (q.sigma - cfg.anchor_sigma).abs()
+        i = distance.argmin()
+        if distance.iloc[i] > cfg.anchor_tolerance or i + 1 >= len(q):
+            continue
+        anchor, higher = q.iloc[i], q.iloc[i + 1]
+        if anchor.relative_spread > row.max_anchor_spread:
+            continue
+        price = (anchor.P_BID + anchor.P_ASK) / 2 if row.basis == "mid" else anchor.P_BID
+        next_price = (higher.P_BID + higher.P_ASK) / 2 if row.basis == "mid" else higher.P_ASK
+        slope = anchor_slope(row.reference, anchor.STRIKE, price, cfg.alpha)
+        secant = (next_price - price) / (higher.STRIKE - anchor.STRIKE)
+        if not secant + 1e-9 < slope <= 1:
+            continue
+        keep = q.STRIKE.lt(anchor.STRIKE) & q.sigma.ge(cfg.anchor_sigma) & q.sigma.between(*sigma_range)
+        if exclude_tick_floor:
+            keep &= ~tick_floor(q.P_BID, q.P_ASK)
+        if min_open_interest > 0:
+            if "open_interest" not in q:
+                continue
+            keep &= pd.to_numeric(q.open_interest, errors="coerce").ge(min_open_interest)
+        if not keep.any():
+            continue
+        out = q.loc[keep, ["option", "series", "expiry", "STRIKE", "dte", "sigma", "P_BID", "P_ASK"]].copy()
+        out["mid"] = (out.P_BID + out.P_ASK) / 2
+        out["preview_price"] = relative_put_price(out.STRIKE, row.reference, anchor.STRIKE, price, cfg.alpha)
+        out = out[np.isfinite(out.preview_price) & out.preview_price.gt(0)]
+        frames.append(out.assign(anchor_strike=anchor.STRIKE, model_slope=slope, market_slope=secant))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def compare_snapshot(snapshot, dte_min=165, dte_max=195, fee=1., max_spread=.5,
