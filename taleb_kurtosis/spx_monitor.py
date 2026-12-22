@@ -1,19 +1,15 @@
 """Read-only SPX delayed feed and same-chain Taleb relative valuation."""
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, replace
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 
 from taleb_kurtosis.power_law import PricingConfig, prepare_chain, price_vector
+from taleb_kurtosis.spx_feed import FeedError, Snapshot, fetch_snapshot, freshness, parse_snapshot
 from taleb_kurtosis.tail_alpha import anchor_market_slope, implied_alpha, local_alpha
 
-SOURCE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json"
-MAX_BYTES = 40 * 1024 * 1024
 REFRESH_SECONDS = 300
 MODEL_VERSION = "bounded-put-v3-alpha-diagnostics"
 COMPARISON_ALPHAS = (2., 2.5, 2.75, 3., 3.5)
@@ -40,105 +36,6 @@ def tick_floor(bid, ask):
     return (bid <= TICK_FLOOR_BID + 1e-9) | (ask <= TICK_FLOOR_ASK + 1e-9)
 
 
-class FeedError(ValueError):
-    pass
-
-
-@dataclass
-class Snapshot:
-    puts: pd.DataFrame
-    spot: float
-    generated_at: pd.Timestamp
-    underlying_at: pd.Timestamp
-    fetched_at: pd.Timestamp
-    raw_contracts: int
-    rejected_symbols: int
-
-
-def timestamp(value, naive_zone):
-    if value is None or value == "":
-        raise FeedError("Brak czasu danych w odpowiedzi Cboe.")
-    try:
-        result = pd.Timestamp(value)
-        if pd.isna(result):
-            raise ValueError("NaT")
-        if result.tzinfo is None:
-            result = result.tz_localize(naive_zone, ambiguous="raise", nonexistent="raise")
-        return result.tz_convert("UTC")
-    except (ValueError, TypeError) as exc:
-        raise FeedError("Niepoprawny czas danych Cboe.") from exc
-
-
-def parse_snapshot(payload, fetched_at=None):
-    if not isinstance(payload, dict) or payload.get("symbol") not in {"_SPX", "SPX", "^SPX"}:
-        raise FeedError("Odpowiedź nie jest łańcuchem SPX.")
-    data = payload.get("data")
-    if not isinstance(data, dict) or data.get("symbol") not in {"_SPX", "SPX", "^SPX"}:
-        raise FeedError("Niepoprawny instrument bazowy.")
-    try:
-        spot = float(data["current_price"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise FeedError("Brak poziomu SPX.") from exc
-    if not np.isfinite(spot) or spot <= 0:
-        raise FeedError("Niepoprawny poziom SPX.")
-    options = data.get("options")
-    if not isinstance(options, list) or not options:
-        raise FeedError("Cboe nie zwróciło kontraktów opcyjnych.")
-    q = pd.DataFrame(options)
-    required = {"option", "bid", "ask", "iv", "delta"}
-    if not required.issubset(q.columns):
-        raise FeedError("Zmieniony format API: brak pól kontraktu, bid/ask lub IV/delta.")
-    # OCC identifiers keep AM SPX and PM SPXW series separate, even on the same date.
-    parts = q.option.astype(str).str.extract(
-        r"^(?P<series>SPXW?)(?P<date>\d{6})(?P<side>[CP])(?P<strike>\d{8})$"
-    )
-    parts["expiry"] = pd.to_datetime("20" + parts.date, format="%Y%m%d", errors="coerce")
-    valid = parts.expiry.notna() & parts.series.notna()
-    puts = q.loc[valid & parts.side.eq("P")].copy()
-    if puts.empty:
-        raise FeedError("Brak poprawnych putów SPX/SPXW.")
-    puts["series"] = parts.loc[puts.index, "series"]
-    puts["expiry"] = parts.loc[puts.index, "expiry"]
-    puts["STRIKE"] = pd.to_numeric(parts.loc[puts.index, "strike"]) / 1000
-    for source, target in [("bid", "P_BID"), ("ask", "P_ASK"), ("iv", "P_IV"), ("delta", "P_DELTA")]:
-        puts[target] = pd.to_numeric(puts[source], errors="coerce")
-    for column in ["volume", "open_interest", "bid_size", "ask_size"]:
-        puts[column] = pd.to_numeric(puts.get(column, np.nan), errors="coerce")
-    # Snapshot envelope uses UTC; underlying last_trade_time uses New York local time.
-    # Neither timestamp certifies freshness of the individual option bid/ask.
-    return Snapshot(
-        puts.reset_index(drop=True), spot, timestamp(payload.get("timestamp"), "UTC"),
-        timestamp(data.get("last_trade_time"), "America/New_York"),
-        timestamp(fetched_at if fetched_at is not None else pd.Timestamp.now(tz="UTC"), "UTC"),
-        len(options), int((~valid).sum()),
-    )
-
-
-def fetch_snapshot():
-    request = Request(SOURCE_URL, headers={"Accept": "application/json", "User-Agent": "SPXTailMonitor/1.0"})
-    try:
-        with urlopen(request, timeout=30) as response:
-            body = response.read(MAX_BYTES + 1)
-        if len(body) > MAX_BYTES:
-            raise FeedError("Odpowiedź Cboe przekracza limit 40 MB.")
-        return parse_snapshot(json.loads(body))
-    except HTTPError as exc:
-        raise FeedError(f"Cboe HTTP {exc.code}. Feed niedostępny; brak nowych notowań.") from None
-    except (URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise FeedError("Nie udało się pobrać poprawnego snapshotu Cboe. Sprawdź sieć lub spróbuj później.") from exc
-
-
-def freshness(snapshot, now=None):
-    now = timestamp(now if now is not None else pd.Timestamp.now(tz="UTC"), "UTC")
-    generation_age = (now - snapshot.generated_at).total_seconds()
-    spot_age = (now - snapshot.underlying_at).total_seconds()
-    if min(generation_age, spot_age) < -60 or snapshot.underlying_at > snapshot.generated_at + pd.Timedelta(minutes=1):
-        return False, "Niespójny czas danych; ranking zablokowany."
-    if generation_age > 1800 or spot_age > 3600:
-        return False, "Nieaktualny snapshot / rynek zamknięty. Ranking bieżący zablokowany."
-    return True, "Dane opóźnione ok. 15 min; wiek poszczególnych bid/ask nieznany."
-
-
 def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
                       max_spread=.5, basis="mid", anchor_sigma=3., max_anchor_spread=DEFAULT_ANCHOR_SPREAD,
                       exclude_tick_floor=True, min_open_interest=0.):
@@ -156,14 +53,18 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
     ranked, audits, smiles = [], [], []
     for (series, expiry), chain in source.groupby(["series", "expiry"], sort=True):
         dte = int(chain.dte.iloc[0])
-        q, reason = prepare_chain(chain, snapshot.spot, dte, cfg)
+        # Yahoo returns each expiry with its own observation of the index.
+        spot = float(chain.reference.iloc[0]) if "reference" in chain else snapshot.spot
+        observed = chain.underlying_at.iloc[0] if "underlying_at" in chain else snapshot.underlying_at
+        provenance = dict(source=snapshot.source, source_url=snapshot.source_url, delta_method=snapshot.delta_method,
+                          source_generated_at=snapshot.generated_at, underlying_at=observed, fetched_at=snapshot.fetched_at)
+        q, reason = prepare_chain(chain, spot, dte, cfg)
         audit = dict(series=series, expiry=expiry, dte=dte, raw_quotes=len(chain), eligible_quotes=0,
                      ranked_quotes=0, reason=reason, atm_iv=np.nan, anchor_strike=np.nan,
                      anchor_sigma=np.nan, anchor_mid=np.nan, anchor_spread=np.nan, alpha_local=np.nan,
                      anchor_target=anchor_sigma, alpha=alpha, basis=basis, model_version=MODEL_VERSION,
                      deeper_zero_bid=0, tick_floor_quotes=0, tick_floor_excluded=0, open_interest_excluded=0,
-                     source_generated_at=snapshot.generated_at, underlying_at=snapshot.underlying_at,
-                     fetched_at=snapshot.fetched_at, fee_per_side=fee, multiplier=cfg.multiplier,
+                     **provenance, reference=spot, fee_per_side=fee, multiplier=cfg.multiplier,
                      max_relative_spread=max_spread, max_anchor_spread=max_anchor_spread,
                      duplicate_rows=int(chain.STRIKE.duplicated(keep=False).sum()))
         if q.empty:
@@ -171,7 +72,7 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
             continue
         smiles.append(q.assign(series=series, expiry=expiry))
         audit.update(atm_iv=float(q.atm_iv.iloc[0]), eligible_quotes=int(q.eligible_quote.sum()))
-        prices, anchor_index, reason = price_vector(q, snapshot.spot, cfg, basis)
+        prices, anchor_index, reason = price_vector(q, spot, cfg, basis)
         audit["reason"] = reason
         if reason != "ok":
             audits.append(audit)
@@ -183,7 +84,7 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
         eligible = q[q.eligible_quote]
         position = int(np.flatnonzero(eligible.index.to_numpy() == anchor_index)[0])
         slope = anchor_market_slope(eligible.STRIKE, (eligible.P_BID + eligible.P_ASK) / 2, position)
-        alpha_local = local_alpha(snapshot.spot, float(anchor.STRIKE), float(anchor_mid), slope)
+        alpha_local = local_alpha(spot, float(anchor.STRIKE), float(anchor_mid), slope)
         # Puts deeper than the anchor without a bid are dropped by the quote filter;
         # they are typically the cheapest strikes, so their count measures selection bias.
         raw_deeper = pd.to_numeric(chain.STRIKE, errors="coerce").lt(anchor.STRIKE)
@@ -205,8 +106,8 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
                      open_interest_excluded=int((candidate & ~oi_ok).sum()))
         keep = candidate & oi_ok & (~floor if exclude_tick_floor else True)
         result = q.loc[keep].copy()
-        mid_prices, _, mid_reason = price_vector(q, snapshot.spot, cfg, "mid")
-        bid_prices, _, bid_reason = price_vector(q, snapshot.spot, cfg, "bid_ask")
+        mid_prices, _, mid_reason = price_vector(q, spot, cfg, "mid")
+        bid_prices, _, bid_reason = price_vector(q, spot, cfg, "bid_ask")
         model_mid = mid_prices[keep]
         result["mid"] = (result.P_BID + result.P_ASK) / 2
         market_price = result.mid if basis == "mid" else result.P_ASK
@@ -214,7 +115,7 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
         model = prices[keep]
         anchor_price = anchor_mid if basis == "mid" else anchor.P_BID
         strikes = result.STRIKE.to_numpy()
-        alpha_implied = implied_alpha(strikes, snapshot.spot, anchor.STRIKE, anchor_price, market_price.to_numpy())
+        alpha_implied = implied_alpha(strikes, spot, anchor.STRIKE, anchor_price, market_price.to_numpy())
         result = result.assign(
             series=series, expiry=expiry, model_price=model, mid_model=model_mid,
             discount=1 - cost / model, gross_discount=1 - market_price / model,
@@ -223,20 +124,19 @@ def evaluate_snapshot(snapshot, dte_min=165, dte_max=195, alpha=3., fee=1.,
             gross_log_edge=log_ratio(model, market_price), net_log_edge=log_ratio(model, cost),
             alpha_implied=alpha_implied,
             # Quote-uncertainty band: dearest ratio (ask / anchor bid) gives the lowest exponent.
-            alpha_implied_low=implied_alpha(strikes, snapshot.spot, anchor.STRIKE, anchor.P_BID, result.P_ASK.to_numpy()),
-            alpha_implied_high=implied_alpha(strikes, snapshot.spot, anchor.STRIKE, anchor.P_ASK, result.P_BID.to_numpy()),
+            alpha_implied_low=implied_alpha(strikes, spot, anchor.STRIKE, anchor.P_BID, result.P_ASK.to_numpy()),
+            alpha_implied_high=implied_alpha(strikes, spot, anchor.STRIKE, anchor.P_ASK, result.P_BID.to_numpy()),
             alpha_local=alpha_local, alpha_gap=alpha_implied - alpha_local,
             tick_floor=floor[keep], mid_check=mid_reason, bid_ask_check=bid_reason,
             cost_usd=cost * cfg.multiplier, anchor_strike=anchor.STRIKE, anchor_spread=anchor_spread,
             anchor_sigma=anchor.sigma, anchor_target=anchor_sigma, anchor_mid=anchor_mid, alpha=alpha, basis=basis,
-            source_generated_at=snapshot.generated_at, underlying_at=snapshot.underlying_at,
-            fetched_at=snapshot.fetched_at, data_type="delayed_indicative", source_url=SOURCE_URL,
+            **provenance, data_type="delayed_indicative",
             fee_per_side=fee, multiplier=cfg.multiplier, model_version=MODEL_VERSION,
         )
         # Sensitivities reuse the same raw chain and quote/slope screens; gross and net are both kept,
         # so the displayed column always matches the selected cost metric.
         for exponent in SENSITIVITY_ALPHAS:
-            alternative, _, why = price_vector(q, snapshot.spot, replace(cfg, alpha=exponent), basis)
+            alternative, _, why = price_vector(q, spot, replace(cfg, alpha=exponent), basis)
             alt_model = alternative[keep] if why == "ok" else np.full(int(keep.sum()), np.nan)
             result[f"gross_log_edge_alpha_{exponent:g}"] = log_ratio(alt_model, market_price)
             result[f"net_log_edge_alpha_{exponent:g}"] = log_ratio(alt_model, cost)

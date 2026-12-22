@@ -1,8 +1,6 @@
 import copy
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
-from urllib.error import HTTPError
 
 import numpy as np
 import pandas as pd
@@ -10,7 +8,7 @@ import pandas as pd
 from taleb_kurtosis.power_law import PricingConfig, relative_put_price
 from taleb_kurtosis.power_law_heatmap import scan_chain
 from taleb_kurtosis.spx_monitor import (
-    FeedError, compare_snapshot, evaluate_snapshot, fetch_snapshot, freshness, parse_snapshot,
+    FeedError, compare_snapshot, evaluate_snapshot, freshness, parse_snapshot,
 )
 from tests.test_power_law import chain, inconsistent_mid_chain
 
@@ -74,12 +72,6 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(freshness(replace(self.snapshot, underlying_at=self.now-pd.Timedelta(days=1)), self.now)[0])
         self.assertFalse(freshness(replace(self.snapshot, generated_at=self.now+pd.Timedelta(minutes=2)), self.now)[0])
         self.assertFalse(freshness(replace(self.snapshot, underlying_at=self.now+pd.Timedelta(minutes=2)), self.now)[0])
-
-    @patch("taleb_kurtosis.spx_monitor.urlopen")
-    def test_api_failure_is_explicit(self, get):
-        get.side_effect = HTTPError("https://example.com", 429, "Limit", {}, None)
-        with self.assertRaisesRegex(FeedError, "429"):
-            fetch_snapshot()
 
     def test_mid_anchor_and_costs(self):
         result, audit, _ = evaluate_snapshot(self.snapshot)

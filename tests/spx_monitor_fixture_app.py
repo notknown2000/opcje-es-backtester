@@ -12,7 +12,7 @@ from taleb_kurtosis.spx_monitor import parse_snapshot
 from tests.test_spx_monitor import payload
 
 
-def fixture_snapshot():
+def fixture_snapshot(dte_min, dte_max):
     return parse_snapshot(payload(pd.Timestamp.now(tz="UTC")))
 
 

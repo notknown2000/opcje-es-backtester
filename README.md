@@ -12,19 +12,18 @@ docker compose up -d --build spx-monitor
 ```
 
 Open <http://localhost:8502>. No historical dataset or API key is required.
-The monitor reads Cboe's delayed SPX/SPXW feed and defaults to 165-195 DTE,
+The monitor reads delayed SPX/SPXW options from [Yahoo Finance](https://finance.yahoo.com/quote/%5ESPX/options/)
+via `yfinance` and defaults to 165-195 DTE,
 same-chain ATM IV, a 3-sigma anchor, alpha 3 and gross mid-to-mid valuation.
 Round-trip fees are shown separately and can be included in the displayed discount.
 It includes a valuation heatmap, contract ranking, price curves, IV smile,
 fixed anchor/alpha scenario comparisons, quote-quality diagnostics and CSV export.
 
-Quotes are delayed approximately 15 minutes. The shared API cache refreshes
-every five minutes while the page is open; there is no unattended collector.
-The feed is not a guaranteed real-time API. Green/red indicates prices below/above
-the assumed relative model, not guaranteed mispricing or executable trading signals.
-The Cboe quote page prohibits automated extraction; a reachable endpoint is not a
-data license. Obtain permission or a licensed source before public operation,
-archiving or redistribution. See the [data restrictions](docs/SPX_MONITOR.md#data).
+The monitor requests the `^SPX` option chain, with an approximate 15-minute delay.
+It caches each DTE range for five minutes while the page is open. Yahoo supplies
+bid, ask and IV. The quote screens use estimated Black–Scholes put delta at zero
+rates and dividends. If no contracts pass the model screens, the **Wycena** tab
+shows the received quotes separately. See [data and limitations](docs/SPX_MONITOR.md#data).
 
 To use a different port:
 
@@ -42,9 +41,9 @@ open-interest screens. See [implied alpha diagnostics](docs/SPX_MONITOR.md#impli
 On <https://share.streamlit.io> choose **Create app**, this repository, branch `main`,
 main file `streamlit_app.py` and Python 3.12. Locally: `streamlit run streamlit_app.py`.
 
-> Deploying makes the app reachable from the internet. The Cboe quote page prohibits
-> automated extraction; keep the app private (Settings > Sharing) unless you have a
-> data license. Cboe may also block requests from cloud IP ranges.
+> The [yfinance project](https://pypi.org/project/yfinance/) describes the data
+> as intended for personal use. Keep the app private unless you have distribution
+> rights. Yahoo may limit requests from shared cloud IP addresses.
 
 See [SPX monitor documentation](docs/SPX_MONITOR.md) for assumptions and limitations.
 
@@ -80,7 +79,7 @@ The [methodology note](data/wycena_opcji_metoda_taleba.md) is included without d
 Run the monitor and shared pricing regression tests:
 
 ```bash
-docker compose run --build --rm -T --no-deps analytics python -m unittest tests.test_spx_monitor tests.test_spx_monitor_dashboard tests.test_tail_alpha tests.test_power_law tests.test_power_law_live tests.test_power_law_heatmap
+docker compose run --build --rm -T --no-deps analytics python -m unittest tests.test_spx_feed tests.test_spx_monitor tests.test_spx_monitor_dashboard tests.test_tail_alpha tests.test_power_law tests.test_power_law_live tests.test_power_law_heatmap
 ```
 
 Other tests live in `tests/`. Some historical dashboard checks require local

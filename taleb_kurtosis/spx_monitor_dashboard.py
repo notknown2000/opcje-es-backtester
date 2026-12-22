@@ -12,6 +12,7 @@ import streamlit as st
 if str(Path(__file__).resolve().parent.parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from taleb_kurtosis.spx_feed import YAHOO_URL
 from taleb_kurtosis.spx_monitor import (
     ABOVE, AT, BELOW, COMPARISON_ALPHAS, COMPARISON_ANCHORS, DEFAULT_ANCHOR_SPREAD, MODEL_VERSION,
     REFRESH_SECONDS, SENSITIVITY_ALPHAS, FeedError, compare_snapshot, evaluate_snapshot, fetch_snapshot, freshness,
@@ -24,10 +25,10 @@ SIGMA_LABELS = ["2.5-3", "3-3.5", "3.5-4", "4-4.5", "4.5-5", "5-6", "6-7", "7-8"
 MAP_EDGE, MAP_GAP = "log(model / cena)", "Luka α"
 
 
-@st.cache_data(ttl=REFRESH_SECONDS, show_spinner=False)
-def get_snapshot():
+@st.cache_data(ttl=REFRESH_SECONDS, max_entries=16, show_spinner=False)
+def get_snapshot(dte_range):
     try:
-        return fetch_snapshot(), None
+        return fetch_snapshot(*dte_range), None
     except FeedError as exc:
         return None, str(exc)
 
@@ -79,9 +80,9 @@ def discount_map(q, edge_column="gross_log_edge", map_metric=MAP_EDGE):
                      tickangle=-45, tickfont_size=10)
     fig.update_yaxes(type="category", tickfont_size=10)
     if gap:
-        title = "Luka α: implikowane − lokalne w kotwicy (zielone = daleki ogon tańszy)"
+        title = "Luka α w ogonie"
     else:
-        title = f"log(model / cena) × 100, {metric_title(edge_column)} (zielone = poniżej modelu)"
+        title = f"log(model / cena) × 100, {metric_title(edge_column)}"
     return chart_style(fig, title, max(300, 120 + 55 * len(grid)))
 
 
@@ -165,15 +166,38 @@ def alpha_figure(q, alpha):
     return chart_style(fig, "α implikowane przez cenę vs α lokalne w kotwicy")
 
 
-def smile_figure(smile, anchor):
+def smile_figure(smile, anchor=None):
     smile = smile[smile.eligible_quote & smile.sigma.between(-.5, 12)].sort_values("sigma")
     iv = go.Figure(go.Scatter(x=smile.sigma, y=smile.P_IV * 100, mode="lines+markers",
                               line=dict(color=TEAL), marker_size=4, customdata=smile.STRIKE,
                               hovertemplate="%{x:.2f} sigma<br>IV %{y:.2f}%<br>Strike %{customdata}<extra></extra>"))
-    iv.add_vline(x=anchor, line_dash="dash", line_color=GREY)
+    if anchor is not None:
+        iv.add_vline(x=anchor, line_dash="dash", line_color=GREY)
     iv.update_xaxes(title="Sigma z ATM IV")
     iv.update_yaxes(title="IV (%)")
     return chart_style(iv, "Uśmiech IV / puty")
+
+
+def show_unranked_quotes(snapshot, audit, basis):
+    """Keep the received market quotes visible when model screens reject the chain."""
+    if audit.empty:
+        st.info("Brak wycenionych kontraktów. Sprawdź serię i zakres dni do wygaśnięcia.")
+        return
+    if audit.reason.eq("anchor_slope_bound").all():
+        message = "Model odrzucił wszystkie serie, bo nachylenie w kotwicy jest zbyt duże względem cen opcji."
+        if basis == "mid":
+            message += " Możesz porównać wynik po zmianie cen na Bid / ask."
+        st.info(message)
+    else:
+        st.info("Brak wycenionych kontraktów dla wybranych filtrów. Powody odrzuceń znajdziesz w zakładce Jakość danych.")
+    quotes = snapshot.puts.merge(audit[["series", "expiry", "dte"]], on=["series", "expiry"])
+    quotes = quotes.assign(distance=(quotes.STRIKE - snapshot.spot).abs()).sort_values(["distance", "expiry"])
+    st.caption(f"Kwotowania bez wyceny modelowej · {len(quotes):,} putów · od najbliższych poziomowi SPX")
+    st.dataframe(quotes[["option", "expiry", "dte", "STRIKE", "P_BID", "P_ASK", "P_IV", "open_interest"]],
+                 hide_index=True, width="stretch", column_config={
+                     "option": "Kontrakt", "expiry": st.column_config.DateColumn("Wygasanie"), "dte": "DTE",
+                     "STRIKE": "Strike", "P_BID": "Bid", "P_ASK": "Ask", "open_interest": "Open interest",
+                     "P_IV": st.column_config.NumberColumn("IV puta", format="percent")})
 
 
 def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigma_range, status, allow_stale,
@@ -181,10 +205,14 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
     edge_column = "gross_log_edge" if metric == "gross_discount" else "net_log_edge"
     now = pd.Timestamp.now(tz="UTC")
     fresh, message = freshness(snapshot, now)
-    st.warning("Cboe / opóźnienie ok. 15 min / wycena orientacyjna. Brak czasu aktualizacji każdego bid/ask.")
-    st.caption(f"Snapshot UTC: {snapshot.generated_at:%Y-%m-%d %H:%M:%S} | "
-               f"SPX UTC: {snapshot.underlying_at:%Y-%m-%d %H:%M:%S} | "
+    st.warning(f"{snapshot.source} / opóźnienie ok. 15 min / wycena orientacyjna. Brak czasu aktualizacji każdego bid/ask.")
+    for warning in snapshot.warnings:
+        st.warning(f"Niepełne dane. {warning}")
+    st.caption(f"SPX UTC: {snapshot.underlying_at:%Y-%m-%d %H:%M:%S} | "
                f"Pobrano UTC: {snapshot.fetched_at:%Y-%m-%d %H:%M:%S}")
+    if snapshot.delta_method == "black_scholes_r0_q0":
+        st.caption("Yahoo Finance podaje bid, ask i IV. Do filtrów jakości szacujemy deltę ze wzoru "
+                   "Blacka–Scholesa przy zerowej stopie procentowej i dywidendzie.")
     if not fresh:
         st.error(message)
         if not allow_stale or message.startswith("Niespójny"):
@@ -197,6 +225,7 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
     if series != "Wszystkie":
         ranked = ranked[ranked.series.eq(series)] if not ranked.empty else ranked
         audit = audit[audit.series.eq(series)] if not audit.empty else audit
+        smiles = smiles[smiles.series.eq(series)] if not smiles.empty else smiles
     if not ranked.empty:
         ranked = ranked[ranked.sigma.between(*sigma_range)]
         ranked = ranked.assign(valuation=np.where(ranked[metric] > 0, BELOW, ABOVE), displayed_metric=metric)
@@ -217,7 +246,7 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
     ranking, curves, variants, diagnostics = st.tabs(["Wycena", "Łańcuch i α", "Warianty", "Jakość danych"])
     with ranking:
         if ranked.empty:
-            st.info("Brak wycenionych kontraktów dla wybranych filtrów. Szczegóły odrzuceń: Jakość danych.")
+            show_unranked_quotes(snapshot, audit, basis)
         else:
             st.plotly_chart(discount_map(ranked, edge_column, map_metric), width="stretch",
                             config={"displayModeBar": False})
@@ -244,7 +273,12 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
             st.download_button("CSV", selected.to_csv(index=False), "spx_tail_valuation.csv", icon=":material/download:")
     with curves:
         if ranked.empty:
-            st.info("Brak łańcucha z poprawną wybraną kotwicą w tym zakresie.")
+            st.info("Brak wycen modelowych w tym zakresie.")
+            if not smiles.empty:
+                for (root, expiry), smile in smiles.groupby(["series", "expiry"]):
+                    st.caption(f"{root} / {expiry:%Y-%m-%d} / ATM IV {smile.atm_iv.iloc[0]:.2%}")
+                    st.plotly_chart(smile_figure(smile), width="stretch", config={"displayModeBar": False},
+                                    key=f"iv_{root}_{expiry:%Y%m%d}")
         else:
             choices = ranked[["series", "expiry", "dte"]].drop_duplicates().sort_values(["expiry", "series"])
             keys = list(zip(choices.series, choices.expiry))
@@ -281,8 +315,8 @@ def render_snapshot(snapshot, dte_range, alpha, fee, spread, basis, series, sigm
                    "Częściowe ograniczenia przy zerowej stopie, nie pełny test arbitrażu. Spot zamiast forwardu.")
         st.caption("Sigma = log(S/K) / (ATM IV * sqrt(DTE/365)). α lokalne: nachylenie z sąsiednich midów w kotwicy. "
                    "α implikowane: wykładnik, przy którym kernel odtwarza cenę względem kotwicy; pasmo z bid/ask. "
-                   "Znacznik snapshotu: UTC; czas SPX bez strefy: America/New_York.")
-        st.link_button("Cboe / SPX", "https://www.cboe.com/delayed_quotes/spx/quote_table/", icon=":material/open_in_new:")
+                   "Dni do wygaśnięcia liczone od daty obserwacji SPX w Nowym Jorku.")
+        st.link_button(f"{snapshot.source} / SPX", snapshot.source_url, icon=":material/open_in_new:")
         st.link_button("Model / artykuł", "https://arxiv.org/abs/1908.02347", icon=":material/article:")
         st.caption(f"Model: {MODEL_VERSION}")
 
@@ -300,7 +334,7 @@ def main():
     st.caption("PUT / POWER LAW / BENCHMARK: KOTWICA 3 SIGMA, ALPHA 3 / DIAGNOSTYKA α IMPLIKOWANEGO")
     with st.sidebar:
         st.subheader("Rynek i wycena")
-        st.caption("Cboe / SPX + SPXW / opóźnione")
+        st.caption("Yahoo Finance / SPX + SPXW / opóźnione")
         dte = st.slider("Dni do wygaśnięcia", 30, 365, (165, 195), step=1)
         series = st.selectbox("Seria", ["Wszystkie", "SPX", "SPXW"])
         basis_label = st.segmented_control("Ceny", ["Mid / mid", "Bid / ask"], default="Mid / mid")
@@ -319,24 +353,26 @@ def main():
         auto = st.toggle("Automatyczne odświeżanie", value=True)
         allow_stale = st.checkbox("Podgląd nieaktualnego snapshotu", value=False)
         st.button("", icon=":material/refresh:", help="Odśwież widok. Wspólny cache API: 5 minut.")
-        st.caption("API co 5 min podczas otwartej sesji. Tylko odczyt; bez zleceń.")
+        st.caption("Odświeżanie co 5 minut dla wybranego zakresu dni. Tylko odczyt, bez zleceń.")
     screens = (("max_anchor_spread", anchor_spread), ("exclude_tick_floor", exclude_floor),
                ("min_open_interest", float(min_oi)))
 
     @st.fragment(run_every=60 if auto else None)
     def panel():
-        with st.spinner("Pobieranie SPX..."):
-            snapshot, error = get_snapshot()
+        with st.spinner("Pobieranie opcji SPX z Yahoo Finance..."):
+            snapshot, error = get_snapshot(tuple(dte))
         if snapshot is not None:
             st.session_state["last_spx_snapshot"] = snapshot
+            st.session_state["last_spx_range"] = tuple(dte)
         else:
             st.error(error)
-            snapshot = st.session_state.get("last_spx_snapshot")
+            if st.session_state.get("last_spx_range") == tuple(dte):
+                snapshot = st.session_state.get("last_spx_snapshot")
             if snapshot is not None:
                 st.warning("Ostatni poprawny snapshot; odświeżenie API nie powiodło się.")
         if snapshot is None:
             st.info("Brak danych rynkowych. Nie podstawiono danych historycznych ani syntetycznych.")
-            st.link_button("Status / źródło Cboe", "https://www.cboe.com/delayed_quotes/spx/quote_table/")
+            st.link_button("Opcje SPX w Yahoo Finance", YAHOO_URL)
             return
         render_snapshot(snapshot, dte, alpha, fee, spread, "bid_ask" if basis_label == "Bid / ask" else "mid",
                         series, sigma, status, allow_stale, anchor,

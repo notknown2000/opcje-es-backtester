@@ -1,5 +1,6 @@
 import unittest
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from streamlit.testing.v1 import AppTest
 
 from taleb_kurtosis.spx_monitor import FeedError, parse_snapshot
 from tests.test_spx_monitor import payload
+from tests.test_power_law import inconsistent_mid_chain
 
 
 class MonitorDashboardTests(unittest.TestCase):
@@ -100,6 +102,35 @@ class MonitorDashboardTests(unittest.TestCase):
             self.assert_clean(app)
             self.assertTrue(any("Ostatni poprawny" in message.value for message in app.warning))
             self.assertTrue(app.dataframe)
+
+    def test_change_dte_does_not_reuse_another_ranges_snapshot_on_failure(self):
+        with patch("taleb_kurtosis.spx_monitor.fetch_snapshot",
+                   side_effect=[self.snapshot, FeedError("Yahoo Finance HTTP 429")]) as fetch:
+            app = self.app().run()
+            self.assertTrue(app.dataframe)
+            fetch.assert_called_once_with(165, 195)
+            app.slider[0].set_range(30, 60).run()
+            self.assert_clean(app)
+            fetch.assert_called_with(30, 60)
+            self.assertFalse(app.dataframe)
+            self.assertIn("429", app.error[0].value)
+
+    def test_market_quotes_visible_when_slope_screen_blocks_ranking(self):
+        puts = inconsistent_mid_chain().assign(series="SPX", expiry=self.snapshot.puts.expiry.iloc[0],
+                                               option=["deep", "anchor", "higher", "atm"], open_interest=42)
+        snapshot = replace(self.snapshot, puts=puts, source="Yahoo Finance", generated_at=None,
+                           delta_method="black_scholes_r0_q0", warnings=("Pominięto termin",))
+        with patch("taleb_kurtosis.spx_monitor.fetch_snapshot", return_value=snapshot):
+            app = self.app().run()
+            self.assert_clean(app)
+            self.assertIn("Yahoo Finance", app.warning[0].value)
+            self.assertTrue(any("Niepełne" in w.value for w in app.warning))
+            self.assertTrue(any("deltę" in c.value for c in app.caption))
+            self.assertTrue(any("nachylenie" in msg.value for msg in app.info))
+            self.assertEqual(len(app.dataframe[0].value), len(puts))
+            self.assertNotIn("model_price", app.dataframe[0].value)
+            self.assertIn("P_BID", app.dataframe[0].value)
+            self.assertEqual(len(app.get("plotly_chart")), 1)
 
 
 if __name__ == "__main__":

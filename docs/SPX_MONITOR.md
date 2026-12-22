@@ -4,43 +4,53 @@ Separate read-only Streamlit application: <http://localhost:8502>.
 
 ```bash
 docker compose up -d --build spx-monitor
-docker compose run --rm -T --no-deps dashboard python -m unittest tests.test_spx_monitor tests.test_spx_monitor_dashboard
+docker compose run --rm -T --no-deps spx-monitor python -m unittest tests.test_spx_feed tests.test_spx_monitor tests.test_spx_monitor_dashboard
 ```
 
 Set `SPX_MONITOR_PORT=8503` when 8502 is occupied. The published port binds to
 127.0.0.1, not all network interfaces. The repository mount is read-only.
-The original dashboard and IBKR adapter are unchanged. No login, API key, order
-submission or subscription purchase is required by this Cboe adapter.
+The original dashboard and IBKR adapter are unchanged. The monitor needs no login
+or API key and never submits orders.
 
 ## Data
 
-Source: [Cboe delayed SPX quotes](https://www.cboe.com/delayed_quotes/spx/quote_table/),
-using its public JSON snapshot at
-`https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json` (HTTP redirects followed).
-This is a website feed, not a contracted API with a stability or uptime guarantee.
-It can change format, throttle requests or become unavailable. No bypass of access
-restrictions is implemented. The Cboe quote page explicitly prohibits automated
-extraction. A reachable JSON endpoint is not permission to collect, archive or
-redistribute quotes. Obtain permission or use a licensed source before operating
-this adapter as a public service. This update does not resolve data licensing.
+The monitor reads [Yahoo Finance SPX options](https://finance.yahoo.com/quote/%5ESPX/options/)
+through [yfinance](https://pypi.org/project/yfinance/). It uses the `^SPX` index
+and keeps SPX and SPXW separate. It makes no requests to Cboe. The old snapshot
+parser remains available for offline tests. No SPY, futures, historical dataset
+or synthetic prices are substituted when Yahoo is unavailable.
 
-- Delayed approximately 15 minutes, **never labelled real-time or executable**.
-- One shared fetch per five minutes while a browser session is open. UI freshness
-  is checked every minute when automatic refresh is enabled. No closed-browser worker.
-- Manual refresh respects the same five-minute cache. Failures are also cached
-  to avoid retry storms; the previous successful session snapshot, if any, is
-  explicitly labelled as a failed-refresh fallback, with its original timestamps.
-- The top-level naive snapshot timestamp is interpreted as UTC; naive underlying
-  `last_trade_time` is interpreted in America/New_York, including DST. These are
-  observed feed conventions, not independently verified exchange bid/ask timestamps.
-- Snapshot generation time, underlying observation time and retrieval time are separate.
-  Individual option last-trade times are **not** used as bid/ask quote times.
-  The feed does not certify synchronized, fresh two-sided quotes for every strike.
-- Snapshot generation older than 30 minutes or underlying observation older than
-  60 minutes blocks the current ranking. An explicit historical-view checkbox can
-  display old data, including after the market closes, labelled as historical.
-  Future/inconsistent timestamps always block ranking, even in historical mode.
-- No historical SPX, synthetic quotes, SPY, futures or crypto are silently substituted.
+- Quotes are delayed by approximately 15 minutes. Yahoo supplies bid, ask, IV,
+  volume and open interest. It omits delta. The eligibility checks use the
+  European put estimate `−Φ(−d1)`, with
+  `d1 = log(S/K)/(IV × √T) + IV × √T / 2`, `T = DTE/365` and zero rates and
+  dividends. Only the screens use this estimate. Bid, ask and IV remain as quoted.
+  CSV exports identify the source and label the estimate `black_scholes_r0_q0`.
+- One request discovers available dates and the underlying observation date.
+  The monitor then requests each expiry in the selected DTE window. It verifies
+  the OCC root, type, expiry and strike and prices each chain using the SPX level
+  returned with that expiry. Contracts with unsupported identifiers are counted
+  in **Jakość danych**. An incomplete download triggers a warning.
+- The shared cache holds results and failures for five minutes per DTE window.
+  Automatic refresh checks the view every minute while a session is open.
+  A manual refresh uses the same cache. A failed refresh can display the session's
+  last successful snapshot for that same DTE window with its original timestamps
+  and a warning.
+- Yahoo's `regularMarketTime` is the index observation time. The header shows
+  the oldest included observation and the download time. Yahoo supplies no
+  snapshot generation time, so `source_generated_at` is blank. The time of an
+  option's last trade does not establish when its bid or ask was updated.
+- A download older than 30 minutes or any included index observation older than
+  60 minutes blocks the current ranking. To inspect old quotes after the
+  market closes, select **Podgląd nieaktualnego snapshotu**. Future or inconsistent
+  timestamps block the ranking even in historical mode.
+- If model screens reject every chain, **Wycena** shows the received put quotes
+  without model prices. **Łańcuch i α** still shows available IV smiles.
+  The **Mid / mid** and **Bid / ask** screens can yield different results.
+
+Yahoo can rate-limit access, particularly on shared hosts. The yfinance project
+describes Yahoo Finance data as intended for personal use. Check the provider's
+terms and obtain appropriate rights before publishing or redistributing quotes.
 
 ## Valuation
 

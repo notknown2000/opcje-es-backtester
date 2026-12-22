@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from PIL import Image, ImageStat
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 
 def main():
@@ -21,11 +21,24 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(url, wait_until="domcontentloaded")
             page.get_by_role("heading", name="SPX / Tail Monitor").wait_for(timeout=60000)
-            page.locator('[data-testid="stDataFrame"]').first.wait_for(timeout=90000)
+            page.locator('[data-testid="stDataFrame"]:visible').first.wait_for(timeout=90000)
             assert page.locator('[data-testid="stException"]').count() == 0
             assert not errors, errors
+            visible = page.locator('[data-testid="stPlotlyChart"]:visible')
+            # The live market may fail the slope screen even when quotes arrived.
+            if page.get_by_text("Kwotowania bez wyceny modelowej", exact=False).is_visible():
+                assert page.get_by_text("DANE SYNTETYCZNE", exact=False).count() == 0
+                page.screenshot(path=str(output / f"{name}-quotes.png"), full_page=True)
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
+                page.get_by_role("tab", name="Jakość danych", exact=True).click()
+                page.get_by_text("Kontrakty w feedzie:", exact=False).wait_for()
+                assert not errors, errors
+                checks.append(dict(viewport=name, unranked_quotes=True, overflow=False, js_errors=errors))
+                page.close()
+                continue
+            chart = visible.first
+            chart.locator(".heatmaplayer image").first.wait_for()
             page.screenshot(path=str(output / f"{name}.png"), full_page=True)
-            chart = page.locator('[data-testid="stPlotlyChart"]').first
             chart.screenshot(path=str(output / f"{name}-heatmap.png"))
             stats = ImageStat.Stat(Image.open(output / f"{name}-heatmap.png").convert("RGB"))
             assert max(stats.stddev) > 10, "Blank heatmap"
@@ -33,30 +46,30 @@ def main():
             colored = sum(1 for r, g, b in pixels.getdata() if (r > g + 15 and r > b + 10)
                           or (g > r + 15 and g > b + 10))
             assert colored > pixels.width * pixels.height * .03, "No colored heatmap cells"
-            assert "3-3.5" in chart.locator(".xaxislayer-above").text_content(), "Sigma axis parsed as dates"
+            # Narrow viewports can skip alternating tick labels.
+            assert chart.locator(".js-plotly-plot").evaluate(
+                "el => el._fullLayout.xaxis.type === 'category' && el.data[0].x.includes('3-3.5')"
+            ), "Sigma axis parsed as dates"
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2"), "Page overflow"
-            page.get_by_role("tab", name="Lancuch i IV").click()
-            page.wait_for_timeout(1000)
-            visible = page.locator('[data-testid="stPlotlyChart"]:visible')
-            assert visible.count() == 2
-            for i in range(2):
-                assert visible.nth(i).locator("svg .scatterlayer .trace").count() >= 1, "Blank curve"
+            page.get_by_role("tab", name="Łańcuch i α", exact=True).click()
+            expect(visible).to_have_count(3)
+            for i in range(3):
+                visible.nth(i).locator("svg .scatterlayer .trace").first.wait_for(state="attached")
             page.screenshot(path=str(output / f"{name}-curves.png"), full_page=True)
-            page.get_by_role("tab", name="Jakosc danych").click()
-            assert page.get_by_text("Kontrakty w feedzie:", exact=False).is_visible()
+            page.get_by_role("tab", name="Jakość danych", exact=True).click()
+            page.get_by_text("Kontrakty w feedzie:", exact=False).wait_for()
             page.get_by_role("tab", name="Warianty", exact=True).click()
-            page.get_by_text("Porownanie kotwic i alph", exact=True).click()
-            comparison = page.locator('[data-testid="stPlotlyChart"]:visible')
-            comparison.wait_for(timeout=60000)
-            assert comparison.locator('.heatmaplayer image').count() > 0
-            assert page.get_by_text('Wspolne kontrakty:', exact=False).is_visible()
+            page.get_by_text("Porównanie kotwic i alf", exact=True).click()
+            comparison = visible
+            comparison.locator(".heatmaplayer image").first.wait_for(timeout=60000)
+            page.get_by_text("Wspólne kontrakty:", exact=False).wait_for()
             page.screenshot(path=str(output / f"{name}-scenarios.png"), full_page=True)
             comparison.screenshot(path=str(output / f"{name}-scenarios-heatmap.png"))
             assert max(ImageStat.Stat(Image.open(output / f"{name}-scenarios-heatmap.png").convert('RGB')).stddev) > 10
             assert page.locator('[data-testid="stException"]').count() == 0
             assert not errors, errors
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
-            checks.append(dict(viewport=name, charts=4, nonblank=True, overflow=False, js_errors=errors))
+            checks.append(dict(viewport=name, charts=5, nonblank=True, overflow=False, js_errors=errors))
             page.close()
         browser.close()
     (output / "browser_validation.json").write_text(json.dumps(checks, indent=2))
